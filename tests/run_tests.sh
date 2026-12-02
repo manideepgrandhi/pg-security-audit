@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+# tests/run_tests.sh - runs pg_audit.sh against a real throw-away PostgreSQL server with simulated Aurora / RDS roles.
+# Needs: psql, jq, python3, openssl, gcc (for the empty "pgaudit" stub library) and a PostgreSQL server install
+# (initdb, pg_ctl, postgres). Set PG_BINDIR to its bin folder if it is not the one pg_config reports.
+# Everything lives in a temp folder that is removed at the end. Nothing here touches a real server.
+set -uo pipefail
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+PG_BINDIR=${PG_BINDIR:-$(pg_config --bindir 2>/dev/null || true)}
+for tool in initdb pg_ctl postgres; do
+    [[ -x "$PG_BINDIR/$tool" ]] || { echo "Missing $PG_BINDIR/$tool: install a PostgreSQL server or set PG_BINDIR" >&2; exit 1; }
+done
+for tool in psql jq python3 openssl gcc; do command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }; done
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/pg_audit_test.XXXXXX")
+PORT=${PG_TEST_PORT:-55442}
+SOCK=$T/sock; DATA=$T/data; OUT=$T/out; WORK=$T/work; mkdir -p "$SOCK" "$OUT" "$WORK"
+# decoy files: if a pattern such as pg_* or * were expanded by the shell, these names would leak into the report
+touch "$WORK/pg_decoy.txt" "$WORK/rds_decoy.txt" "$WORK/dev_decoy.txt"
+cleanup() { "$PG_BINDIR/pg_ctl" -D "$DATA" -m immediate stop >/dev/null 2>&1 || true; rm -rf -- "$T"; }
+trap cleanup EXIT
+unset PGHOST PGHOSTADDR PGPORT PGUSER PGDATABASE PGPASSWORD PGPASSFILE PGSERVICE PGSSLMODE PGOPTIONS
+export PGPASSFILE=/nonexistent/pgpass   # nothing from the real home folder leaks into the tests
+
+PASS=0; FAIL=0
+ok()   { PASS=$((PASS + 1)); }
+bad()  { FAIL=$((FAIL + 1)); printf 'FAIL: %s\n' "$1" >&2; [[ -n "${2:-}" ]] && printf '      %s\n' "$2" >&2; }
+check() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok; else bad "$d"; fi; }
+# jqok DESC FILE JQ_EXPR: the CSV in FILE, as a list of objects, must satisfy the jq expression
+csvj() { python3 -c 'import csv,json,sys; print(json.dumps(list(csv.DictReader(open(sys.argv[1], newline="", encoding="utf-8")))))' "$1"; }
+jqok() { local d=$1 f=$2 e=$3; if csvj "$f" | jq -e "$e" >/dev/null 2>&1; then ok; else bad "$d" "jq: $e"; fi; }
+# run NAME ARGS...: run pg_audit.sh, keep stdout/stderr/exit code in $OUT/NAME.*
+run() { local n=$1; shift; ( cd "$WORK" && "$ROOT/pg_audit.sh" "$@" >"$OUT/$n.out" 2>"$OUT/$n.err" </dev/null; echo $? >"$OUT/$n.rc" ); }
+rc()  { cat "$OUT/$1.rc"; }
+newest() { ls -t "$OUT"/"$1"/*."$2" 2>/dev/null | head -n1; }
+
+# ---------------------------------------------------------------------------- 1. command line and settings file
+echo "== command line and settings file"
+CONF=$ROOT/pg_audit.conf
+run help --help;               [[ $(rc help) == 0 ]] && grep -q -- '--all-dbs' "$OUT/help.out" && ok || bad "--help"
+run ver --version;             [[ $(rc ver) == 0 ]] && grep -q '^pg_audit.sh [0-9]' "$OUT/ver.out" && ok || bad "--version"
+run nosrv --db x;              [[ $(rc nosrv) == 1 ]] && grep -q -- '--server is required' "$OUT/nosrv.err" && ok || bad "--server required"
+run nodb --server h;           [[ $(rc nodb) == 1 ]] && grep -q -- '--db NAME or --all-dbs' "$OUT/nodb.err" && ok || bad "--db or --all-dbs required"
+run both --server h --db x --all-dbs; [[ $(rc both) == 1 ]] && ok || bad "--db and --all-dbs together refused"
+run badopt --server h --nope;  [[ $(rc badopt) == 1 ]] && ok || bad "unknown option refused"
+run pw --server h --db x --password secret; [[ $(rc pw) == 1 ]] && ! grep -q secret "$OUT/pw.err" && ok || bad "--password refused and not echoed"
+run noconf --server h --db x --conf "$T/missing.conf"; [[ $(rc noconf) == 2 ]] && ok || bad "missing conf exit 2"
+run skipdb --server h --db rdsadmin; [[ $(rc skipdb) == 1 ]] && grep -q skip_databases "$OUT/skipdb.err" && ok || bad "--db rdsadmin refused"
+run cc --check-conf;           [[ $(rc cc) == 0 ]] && grep -q 'configuration is valid' "$OUT/cc.out" && ok || bad "--check-conf"
+run cc2 --check-conf --port 6543 -u someone; grep -E '^  port +6543 +CLI' "$OUT/cc2.out" >/dev/null && grep -E '^  user +someone +CLI' "$OUT/cc2.out" >/dev/null && grep -E '^  sslmode +require +conf' "$OUT/cc2.out" >/dev/null && ok || bad "CLI overrides win and are labelled"
+bad_conf() {   # bad_conf NAME SED_EXPR EXPECTED_TEXT
+    sed -E "$2" "$CONF" >"$T/$1.conf"
+    run "$1" --check-conf --conf "$T/$1.conf"
+    if [[ $(rc "$1") == 2 ]] && grep -q -- "$3" "$OUT/$1.err"; then ok; else bad "conf error: $1" "$(cat "$OUT/$1.err")"; fi
+}
+bad_conf unknownkey 's/^port = 5432/port = 5432\nbogus = 1/' "unknown setting 'bogus'"
+bad_conf dupkey 's/^port = 5432/port = 5432\nport = 5433/' "'port' appears twice"
+bad_conf missingkey '/^display_tz/d' "missing setting 'display_tz'"
+bad_conf badport 's/^port = 5432/port = 99999/' "port"
+bad_conf badsev 's/^severity_ssl = HIGH/severity_ssl = SEVERE/' "severity_ssl"
+bad_conf badsslmode 's/^sslmode = require/sslmode = maybe/' "sslmode"
+bad_conf badclass 's/^expected_pgaudit_log = .*/expected_pgaudit_log = ddl,bogus/' "not a pgaudit class"
+bad_conf badline 's/^port = 5432/port 5432/' "expected 'key = value'"
+bad_conf iamprefer 's/^auth = pgpass/auth = iam/; s/^sslmode = require/sslmode = prefer/' "auth = iam needs sslmode"
+bad_conf badtz 's/^display_tz = .*/display_tz = Mars\/Olympus/' "display_tz"
+bad_conf emptyuser 's/^user = .*/user =/' "must not be empty"
+sed -E 's/^port = 5432 *$/port = 5433   # comment after a value/' "$CONF" >"$T/trail.conf"
+run trail --check-conf --conf "$T/trail.conf"; grep -E '^  port +5433 ' "$OUT/trail.out" >/dev/null && ok || bad "trailing # comment ignored"
+
+# ---------------------------------------------------------------------------- 2. throw-away server
+echo "== starting PostgreSQL ($("$PG_BINDIR/postgres" --version))"
+"$PG_BINDIR/initdb" -D "$DATA" -U postgres --no-locale -E UTF8 --auth-local=trust --auth-host=scram-sha-256 >"$T/init.log" 2>&1 || { cat "$T/init.log"; exit 1; }
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost -keyout "$T/server.key" -out "$T/server.crt" >/dev/null 2>&1
+chmod 600 "$T/server.key"
+PGMAJOR=$("$PG_BINDIR/postgres" --version | sed -E 's/^[^0-9]*([0-9]+).*/\1/')
+gcc -shared -fPIC -DPGV=$((PGMAJOR * 100)) -o "$T/pgaudit.so" "$ROOT/tests/stub_pgaudit.c" || { echo "cannot build the pgaudit stub" >&2; exit 1; }
+write_server_conf() {   # write_server_conf  (ssl, log_connections, rds.force_ssl, pgaudit.log from the variables below)
+    cat >"$DATA/postgresql.auto.conf" <<CONF
+listen_addresses = '127.0.0.1'
+unix_socket_directories = '$SOCK'
+port = $PORT
+ssl = ${S_SSL:-on}
+ssl_cert_file = '$T/server.crt'
+ssl_key_file = '$T/server.key'
+rds.force_ssl = ${S_FORCE:-1}
+log_connections = ${S_LOGCONN:-off}
+log_disconnections = ${S_LOGDISC:-off}
+log_statement = all
+log_line_prefix = '%a|%u|'
+dynamic_library_path = '$T:\$libdir'
+shared_preload_libraries = '${S_PRELOAD:-}'
+${S_PGAUDIT:+pgaudit.log = '$S_PGAUDIT'}
+CONF
+}
+start_server() { "$PG_BINDIR/pg_ctl" -D "$DATA" -l "$T/server.log" -w -t 60 restart >/dev/null 2>&1 || "$PG_BINDIR/pg_ctl" -D "$DATA" -l "$T/server.log" -w -t 60 start >/dev/null; }
+write_server_conf; start_server || { cat "$T/server.log"; exit 1; }
+export PGHOST=$SOCK PGPORT=$PORT PGUSER=postgres
+psql -X -q -v ON_ERROR_STOP=1 -f "$ROOT/tests/fixture.sql" || { echo "fixture failed" >&2; exit 1; }
+unset PGHOST PGPORT PGUSER
+printf '127.0.0.1:%s:*:secaudit_ro:auditpw\n127.0.0.1:%s:*:iam_audit:FAKETOKEN123\n127.0.0.1:%s:*:plain_ro:plainpw\n' "$PORT" "$PORT" "$PORT" >"$T/pgpass"; chmod 600 "$T/pgpass"
+
+# A conf for this test server (copy of the shipped one with the connection and expected lists adjusted)
+sed -E "s|^port = .*|port = $PORT|; s|^output_dir = .*|output_dir = $OUT/reports|; s|^expected_no_expiry =.*|expected_no_expiry = etl_loader|" "$CONF" >"$T/test.conf"
+
+# ---------------------------------------------------------------------------- 3. superuser audit over the socket, one database
+echo "== server-level checks (socket, superuser login)"
+run a1 --server "$SOCK" --user postgres --db orders --conf "$T/test.conf" --sslmode disable
+[[ $(rc a1) == 0 ]] && ok || bad "run a1 exit 0" "$(cat "$OUT/a1.err")"
+H=$(ls "$OUT"/reports/*.html 2>/dev/null | head -n1); C=$(ls "$OUT"/reports/*.csv 2>/dev/null | head -n1)
+[[ -f "$H" && -f "$C" ]] && ok || bad "html and csv written"
+grep -q '^Output (2 files):' "$OUT/a1.err" && grep -qx "  $H" "$OUT/a1.err" && grep -qx "  $C" "$OUT/a1.err" && ok || bad "full output paths printed"
+[[ "$H" == /* ]] && ok || bad "output paths are absolute"
+[[ $(stat -c %a "$H") == 600 && $(stat -c %a "$C") == 600 ]] && ok || bad "report files are mode 600"
+grep -q 'mode: --db orders' "$OUT/a1.err" && ok || bad "console shows mode"
+grep -qE 'findings: [0-9]+ \(HIGH [0-9]+, MEDIUM [0-9]+, LOW [0-9]+\)' "$OUT/a1.err" && ok || bad "console findings line"
+jqok "csv has the 22 sample columns" "$C" '.[0] | keys | length == 22'
+jqok "server rows say (server) in the Database column" "$C" 'all(.[]; .database == "(server)")'
+jqok "hidden roles are never listed (rdsadmin, rds_*, pg_*)" "$C" 'all(.[]; (.role | test("^(rdsadmin|rdsrepladmin|rds_|pg_)") | not))'
+jqok "rdsXhelper is not hidden by rds_* (the _ is literal)" "$C" 'any(.[]; .role == "rdsxhelper")'
+jqok "superusers: postgres is a superuser, expected" "$C" 'any(.[]; .check | startswith("Superusers")) and any(.[]; (.check | startswith("Superusers")) and .role == "postgres" and .rolsuper == "yes" and .expected == "yes" and .severity == "HIGH")'
+jqok "superusers: dba_manideep is a rds_superuser member, expected" "$C" 'any(.[]; (.check | startswith("Superusers")) and .role == "dba_manideep" and .member_of == "rds_superuser" and .expected == "yes")'
+jqok "superusers: app_orders is a rds_superuser member, not expected" "$C" 'any(.[]; (.check | startswith("Superusers")) and .role == "app_orders" and .expected == "no" and .severity == "HIGH")'
+jqok "superusers: membership through a group is found (dev_nested via team_admins)" "$C" 'any(.[]; (.check | startswith("Superusers")) and .role == "dev_nested" and .member_of == "rds_superuser" and (.notes | contains("personal login")))'
+jqok "superusers: rdsadmin superuser is hidden" "$C" 'all(.[]; .role != "rdsadmin")'
+jqok "createrole: dba_manideep CREATEROLE, CREATEDB expected" "$C" 'any(.[]; (.check | startswith("Roles with CREATEROLE")) and .role == "dba_manideep" and .privilege == "CREATEROLE, CREATEDB" and .expected == "yes" and .severity == "MEDIUM")'
+jqok "createrole: deploy_bot CREATEDB not expected" "$C" 'any(.[]; (.check | startswith("Roles with CREATEROLE")) and .role == "deploy_bot" and .privilege == "CREATEDB" and .expected == "no")'
+jqok "expiry: dev_ramesh listed, MEDIUM, personal login" "$C" 'any(.[]; (.check | startswith("Login roles")) and .role == "dev_ramesh" and .severity == "MEDIUM" and .auth == "password" and .valid_until == "null" and (.notes | contains("personal login")))'
+jqok "expiry: IAM role app_payments is LOW and expected" "$C" 'any(.[]; (.check | startswith("Login roles")) and .role == "app_payments" and .auth == "IAM" and .severity == "LOW" and .expected == "yes")'
+jqok "expiry: etl_loader tagged expected through expected_no_expiry (still MEDIUM)" "$C" 'any(.[]; (.check | startswith("Login roles")) and .role == "etl_loader" and .expected == "yes" and .severity == "MEDIUM")'
+jqok "expiry: infinity counts as no expiry" "$C" 'any(.[]; (.check | startswith("Login roles")) and .role == "deploy_bot" and .valid_until == "infinity")'
+jqok "expiry: a role with an expiry date is not listed" "$C" 'all(.[]; (.check | startswith("Login roles") | not) or (.role != "contractor_anita" and .role != "app_orders"))'
+jqok "expiry: NOLOGIN roles are not listed" "$C" 'all(.[]; (.check | startswith("Login roles") | not) or .role != "nologin_role")'
+jqok "expiry: login role with no password and no IAM is skipped when pg_authid is readable" "$C" 'all(.[]; (.check | startswith("Login roles") | not) or .role != "nopass_cert")'
+jqok "settings: ssl on is OK, not a finding" "$C" 'any(.[]; .setting == "ssl" and .current_value == "on" and .status == "OK" and .severity == "")'
+jqok "settings: rds.force_ssl = 1 is OK" "$C" 'any(.[]; .setting == "rds.force_ssl" and .status == "OK")'
+jqok "settings: log_connections off is a MEDIUM finding" "$C" 'any(.[]; .setting == "log_connections" and .status == "FAIL" and .severity == "MEDIUM" and .current_value == "off")'
+jqok "settings: log_disconnections off is a MEDIUM finding" "$C" 'any(.[]; .setting == "log_disconnections" and .status == "FAIL" and .severity == "MEDIUM")'
+jqok "settings: pgaudit not loaded is a MEDIUM finding, pgaudit.log is N/A" "$C" 'any(.[]; .setting == "shared_preload_libraries" and .status == "FAIL" and .severity == "MEDIUM") and any(.[]; .setting == "pgaudit.log" and .status == "N/A" and .severity == "")'
+
+# ---------------------------------------------------------------------------- 4. CSV is Excel-safe
+echo "== CSV and HTML safety"
+jqok "CSV: leading-zero role name is a text formula =\"0123\"" "$C" 'any(.[]; .role == "=\"0123\"")'
+jqok "CSV: date-like role name is a text formula" "$C" 'any(.[]; .role == "=\"2026-12-31\"")'
+jqok "CSV: role starting with - is guarded with a leading apostrophe" "$C" 'any(.[]; .role == "'"'"'-lead")'
+jqok "CSV: role starting with = (formula) is guarded" "$C" 'any(.[]; (.role | startswith("'"'"'=HYPERLINK")))'
+jqok "CSV: collected_at is a text formula" "$C" 'all(.[]; .collected_at | test("^=\"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]+ UTC\"$"))'
+jqok "CSV: no cell starts with a bare = + @ - (only =\"...\" text formulas)" "$C" 'all(.[][]; (test("^[=+@-]") | not) or test("^=\"[^\"]*\"$"))'
+python3 - "$C" >/dev/null 2>&1 <<'PY' && ok || bad "CSV: every line has 22 fields and the header is first"
+import csv,sys
+rows=list(csv.reader(open(sys.argv[1],newline='',encoding='utf-8')))
+assert rows[0][0]=='check' and all(len(r)==22 for r in rows)
+PY
+! grep -q '<script>alert' "$H" && grep -q '&lt;script&gt;alert(1)&lt;/script&gt;' "$H" && ok || bad "HTML: role names are escaped"
+! grep -qiE 'auditpw|FAKETOKEN|password *=' "$H" "$C" && ok || bad "no password or token in the reports"
+HEAD=$(sed -n '/<header>/,/<\/header>/p' "$H")
+grep -q 'Generated 20[0-9-]* [0-9:]* UTC &middot; 20[0-9-]* [0-9:]* IST' <<<"$HEAD" && ok || bad "HTML header: UTC and IST time" "$HEAD"
+! grep -qiE 'region|us-east|ap-south' <<<"$HEAD" && ok || bad "HTML header has no region noise"
+grep -q 'hidden roles: rdsadmin, rdsrepladmin, rds_\*, pg_\*' <<<"$HEAD" && ok || bad "HTML header lists hidden roles"
+! grep -qE 'decoy' "$H" "$C" && ok || bad "patterns with * are not expanded by the shell (decoy file names leaked)"
+grep -q 'database orders' <<<"$HEAD" && ok || bad "HTML header names the database scope"
+grep -c '<section id=' "$H" | grep -qx 4 && ok || bad "HTML: four check sections"
+grep -q 'prefers-color-scheme: dark' "$H" && ok || bad "HTML: dark mode CSS"
+grep -q '<option value="UNEXP">' "$H" && ok || bad "HTML: filter present"
+python3 - "$H" >/dev/null 2>&1 <<'PY' && ok || bad "HTML: tags balance"
+import sys
+from html.parser import HTMLParser
+void={'meta','br','img','input','link','hr'}
+class P(HTMLParser):
+    def __init__(s): super().__init__(); s.st=[]
+    def handle_starttag(s,t,a):
+        if t not in void: s.st.append(t)
+    def handle_endtag(s,t):
+        assert s.st and s.st.pop()==t, t
+p=P(); p.feed(open(sys.argv[1],encoding='utf-8').read()); assert not p.st
+PY
+
+# ---------------------------------------------------------------------------- 5. --all-dbs
+echo "== --all-dbs"
+rm -rf "$OUT/reports"
+run a2 --server "$SOCK" --user postgres --all-dbs --conf "$T/test.conf" --sslmode disable
+[[ $(rc a2) == 0 ]] && ok || bad "run a2 exit 0" "$(cat "$OUT/a2.err")"
+grep -q 'databases: 4 (inventory, orders, payments, postgres); skipped: rdsadmin, template0, template1' "$OUT/a2.err" && ok || bad "--all-dbs lists databases, skips template0/1, rdsadmin and no-connect databases" "$(grep databases: "$OUT/a2.err")"
+H2=$(ls "$OUT"/reports/*.html | head -n1)
+grep -q 'all databases (inventory, orders, payments, postgres)' "$H2" && ok || bad "HTML header lists the databases"
+run a3 --server "$SOCK" --user postgres --db nosuchdb --conf "$T/test.conf" --sslmode disable
+[[ $(rc a3) == 3 ]] && grep -q 'nosuchdb' "$OUT/a3.err" && ok || bad "unknown database exit 3" "$(cat "$OUT/a3.err")"
+
+# ---------------------------------------------------------------------------- 6. audit login without superuser, TCP + SSL, .pgpass and PGPASSWORD
+echo "== read-only audit login over TCP with SSL"
+rm -rf "$OUT/reports"
+PGPASSFILE=$T/pgpass run b1 --server 127.0.0.1 --user secaudit_ro --db postgres --conf "$T/test.conf"
+[[ $(rc b1) == 0 ]] && ok || bad "run b1 (pgpass, sslmode require) exit 0" "$(cat "$OUT/b1.err")"
+grep -q 'auth: .pgpass / PGPASSWORD (user secaudit_ro)' "$OUT/b1.err" && ok || bad "console shows pgpass auth"
+B=$(ls "$OUT"/reports/*.csv | head -n1)
+[[ $B == *pg_audit_127-0-0-1_* ]] && ok || bad "IP address server label in file name" "$B"
+jqok "limited login: password presence unknown, roles shown as password (assumed)" "$B" 'any(.[]; .role == "dev_ramesh" and .auth == "password (assumed)")'
+jqok "limited login: no-password role listed because pg_authid is not readable" "$B" 'any(.[]; (.check | startswith("Login roles")) and .role == "nopass_cert")'
+jqok "limited login: settings visible through pg_read_all_settings" "$B" 'any(.[]; .setting == "ssl" and .status == "OK")'
+rm -rf "$OUT/reports"
+PGPASSFILE=$T/pgpass run b1p --server 127.0.0.1 --user plain_ro --db postgres --conf "$T/test.conf"
+[[ $(rc b1p) == 0 ]] && ok || bad "run b1p (login without pg_read_all_settings) exit 0" "$(cat "$OUT/b1p.err")"
+P=$(ls "$OUT"/reports/*.csv | head -n1)
+jqok "no pg_read_all_settings: shared_preload_libraries is N/A (not an error, not a finding)" "$P" 'any(.[]; .setting == "shared_preload_libraries" and .status == "N/A" and .severity == "") and any(.[]; .setting == "ssl" and .status == "OK")'
+rm -rf "$OUT/reports"
+PGPASSFILE=/nonexistent PGPASSWORD=auditpw run b2 --server 127.0.0.1 --user secaudit_ro --db postgres --conf "$T/test.conf"
+[[ $(rc b2) == 0 ]] && ok || bad "run b2 (PGPASSWORD env) exit 0" "$(cat "$OUT/b2.err")"
+rm -rf "$OUT/reports"
+PGPASSFILE=/nonexistent PGPASSWORD=wrongpw run b3 --server 127.0.0.1 --user secaudit_ro --db postgres --conf "$T/test.conf"
+[[ $(rc b3) == 3 ]] && grep -q 'password authentication failed' "$OUT/b3.err" && ! grep -q wrongpw "$OUT/b3.err" && [[ ! -d "$OUT/reports" ]] && ok || bad "wrong password: exit 3, clear message, no files, password not echoed" "$(cat "$OUT/b3.err")"
+PGPASSFILE=/nonexistent run b4 --server 127.0.0.1 --user secaudit_ro --db postgres --conf "$T/test.conf" </dev/null
+[[ $(rc b4) == 3 ]] && ok || bad "no password at all: exit 3, never prompts" "$(cat "$OUT/b4.err")"
+run b5 --server 127.0.0.1 --port 1 --user secaudit_ro --db postgres --conf "$T/test.conf"
+[[ $(rc b5) == 3 && ! -d "$OUT/reports" ]] && ok || bad "unreachable server: exit 3, no files"
+
+# ---------------------------------------------------------------------------- 7. IAM token
+echo "== IAM token"
+mkdir -p "$T/bin"
+cat >"$T/bin/aws" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$T/aws.args"
+[[ -n "\${AWS_STUB_FAIL:-}" ]] && { echo "Unable to locate credentials" >&2; exit 255; }
+printf 'FAKETOKEN123\n'
+STUB
+chmod +x "$T/bin/aws"
+sed -E "s|^auth = .*|auth = iam|; s|^aws_region =.*|aws_region = eu-west-1|; s|^aws_profile =.*|aws_profile = prod|" "$T/test.conf" >"$T/iam.conf"
+rm -rf "$OUT/reports"; : >"$T/aws.args"
+PATH="$T/bin:$PATH" run c1 --server 127.0.0.1 --user iam_audit --db postgres --conf "$T/iam.conf"
+[[ $(rc c1) == 0 ]] && ok || bad "run c1 (IAM) exit 0" "$(cat "$OUT/c1.err")"
+grep -qx "rds generate-db-auth-token --hostname 127.0.0.1 --port $PORT --username iam_audit --region eu-west-1 --profile prod" "$T/aws.args" && ok || bad "aws CLI called with host, port, user, region, profile" "$(cat "$T/aws.args")"
+grep -q 'auth: IAM token (user iam_audit, region eu-west-1, profile prod)' "$OUT/c1.err" && ok || bad "console shows IAM auth"
+! grep -rq FAKETOKEN123 "$OUT/c1.err" "$OUT/c1.out" "$OUT/reports" && ok || bad "token never printed or saved"
+: >"$T/aws.args"; rm -rf "$OUT/reports"
+sed -E "s|^aws_region = .*|aws_region =|" "$T/iam.conf" >"$T/iam_noregion.conf"
+PATH="$T/bin:$PATH" run c2 --server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com --user iam_audit --db postgres --conf "$T/iam_noregion.conf"
+grep -q -- '--region us-east-1' "$T/aws.args" && ok || bad "region taken from the Aurora host name" "$(cat "$T/aws.args")"
+PATH="$T/bin:$PATH" run c3 --server 127.0.0.1 --user iam_audit --db postgres --conf "$T/iam_noregion.conf"
+[[ $(rc c3) == 2 ]] && grep -q 'aws_region' "$OUT/c3.err" && ok || bad "IAM with no region: exit 2 and says set aws_region" "$(cat "$OUT/c3.err")"
+AWS_STUB_FAIL=1 PATH="$T/bin:$PATH" run c4 --server 127.0.0.1 --user iam_audit --db postgres --conf "$T/iam.conf"
+[[ $(rc c4) == 3 ]] && grep -q 'Unable to locate credentials' "$OUT/c4.err" && ok || bad "aws failure: exit 3 with the AWS message" "$(cat "$OUT/c4.err")"
+# no aws CLI on the PATH: a clean error (only checked when the box has no aws in the system folders)
+mkdir -p "$T/nobin"; for b in bash env dirname mktemp rm cat head grep date tr basename jq psql cp mkdir; do ln -sf "$(command -v $b)" "$T/nobin/$b"; done
+PATH="$T/nobin" run c6 --server 127.0.0.1 --user iam_audit --db postgres --conf "$T/iam.conf"
+[[ $(rc c6) == 3 ]] && grep -q 'needs the AWS CLI' "$OUT/c6.err" && ok || bad "no aws CLI: exit 3 with a clear message" "$(cat "$OUT/c6.err")"
+run c7 --server 127.0.0.1 --user iam_audit --db postgres --conf "$T/test.conf" --auth iam --sslmode prefer
+[[ $(rc c7) == 2 ]] && ok || bad "--auth iam --sslmode prefer refused"
+
+# ---------------------------------------------------------------------------- 8. read-only proof
+echo "== read-only"
+APPLOG=$(grep -E '^pg_audit\|' "$T/server.log" || true)
+[[ -n "$APPLOG" ]] && ok || bad "server log shows pg_audit sessions (log_statement = all)"
+! grep -qiE 'statement: *(insert|update|delete|truncate|create|alter|drop|grant|revoke|copy|vacuum|analyze|set role|set session)' <<<"$APPLOG" && ok || bad "pg_audit sent no write or privilege statement" "$(grep -iE 'statement: *(insert|update|delete|create|alter|drop|grant)' <<<"$APPLOG" | head -3)"
+grep -q 'BEGIN READ ONLY' <<<"$APPLOG" && ok || bad "audit runs in a READ ONLY transaction"
+PGOPTIONS='-c default_transaction_read_only=on' psql -X -q -h "$SOCK" -p "$PORT" -U postgres -d postgres -c 'CREATE TABLE should_fail(i int)' >/dev/null 2>"$T/ro.err"
+grep -q 'read-only transaction' "$T/ro.err" && ok || bad "the session settings used by the script really block writes"
+psql -X -At -h "$SOCK" -p "$PORT" -U postgres -d postgres -c "SELECT count(*) FROM pg_class WHERE relname LIKE 'secaudit%'" | grep -qx 0 && ok || bad "nothing was created on the server"
+
+# ---------------------------------------------------------------------------- 9. settings that change the result
+echo "== expected lists, hidden roles, severities"
+sed -E 's|^hidden_roles = .*|hidden_roles = rdsadmin,rdsrepladmin,rds_*,pg_*,dev_*|; s|^severity_superuser = .*|severity_superuser = LOW|; s|^expected_superusers = .*|expected_superusers = *|' "$T/test.conf" >"$T/alt.conf"
+rm -rf "$OUT/reports"
+run d1 --server "$SOCK" --user postgres --db postgres --conf "$T/alt.conf" --sslmode disable
+D=$(ls "$OUT"/reports/*.csv | head -n1)
+jqok "hidden_roles from the conf hides dev_*" "$D" 'all(.[]; .role | startswith("dev_") | not)'
+jqok "severity_superuser = LOW applies" "$D" 'all(.[] | select(.check | startswith("Superusers")); .severity == "LOW" and .expected == "yes")'
+rm -rf "$OUT/reports"
+run d2 --server "$SOCK" --user postgres --db postgres --conf "$T/test.conf" --sslmode disable -o "$T/other_out"
+[[ $(rc d2) == 0 && -n "$(ls "$T"/other_out/*.html 2>/dev/null)" ]] && grep -q "$T/other_out/pg_audit_" "$OUT/d2.err" && ok || bad "-o overrides output_dir and the folder is created"
+
+# ---------------------------------------------------------------------------- 10. settings the live server can change: pgaudit, logging, SSL
+echo "== pgaudit loaded, logging on, SSL off (server restarts)"
+settings_case() {   # settings_case NAME  (server variables set by the caller): run and leave the CSV in $SC
+    rm -rf "$OUT/reports"; write_server_conf; start_server || { cat "$T/server.log" >&2; exit 1; }
+    run "$1" --server "$SOCK" --user postgres --db postgres --conf "$T/test.conf" --sslmode disable
+    [[ $(rc "$1") == 0 ]] || bad "run $1 exit 0" "$(cat "$OUT/$1.err")"
+    SC=$(ls "$OUT"/reports/*.csv | head -n1)
+}
+S_PRELOAD=pgaudit S_PGAUDIT=ddl S_LOGCONN=on S_LOGDISC=on settings_case e1
+jqok "pgaudit loaded: shared_preload_libraries OK" "$SC" 'any(.[]; .setting == "shared_preload_libraries" and .status == "OK" and (.current_value | contains("pgaudit")))'
+jqok "pgaudit.log = ddl: FAIL, note lists role and write" "$SC" 'any(.[]; .setting == "pgaudit.log" and .status == "FAIL" and .severity == "MEDIUM" and (.notes | contains("role, write")))'
+jqok "log_connections / log_disconnections on: OK" "$SC" 'all(.[] | select(.setting | IN("log_connections", "log_disconnections")); .status == "OK")'
+S_PRELOAD=pgaudit S_PGAUDIT='ddl, role, write, read' settings_case e2
+jqok "pgaudit.log with all expected classes (and more): OK" "$SC" 'any(.[]; .setting == "pgaudit.log" and .status == "OK")'
+S_PRELOAD=pgaudit S_PGAUDIT=all settings_case e3
+jqok "pgaudit.log = all: OK" "$SC" 'any(.[]; .setting == "pgaudit.log" and .status == "OK")'
+S_PRELOAD=pgaudit S_PGAUDIT=none settings_case e3b
+jqok "pgaudit.log = none: FAIL" "$SC" 'any(.[]; .setting == "pgaudit.log" and .status == "FAIL")'
+S_SSL=off S_FORCE=0 settings_case e4
+jqok "ssl off: HIGH finding" "$SC" 'any(.[]; .setting == "ssl" and .status == "FAIL" and .severity == "HIGH")'
+jqok "rds.force_ssl = 0: HIGH finding" "$SC" 'any(.[]; .setting == "rds.force_ssl" and .status == "FAIL" and .severity == "HIGH")'
+S_SSL=off S_FORCE=0 S_PRELOAD=pgaudit S_PGAUDIT='ddl,role,write' S_LOGCONN=on S_LOGDISC=on settings_case e5
+jqok "all settings good except ssl: only the two SSL findings in Key settings" "$SC" '[.[] | select(.check == "Key settings" and .status == "FAIL")] | length == 2'
+
+echo
+printf 'passed %d, failed %d\n' "$PASS" "$FAIL"
+(( FAIL == 0 ))
