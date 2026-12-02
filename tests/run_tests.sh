@@ -62,6 +62,9 @@ bad_conf badclass 's/^expected_pgaudit_log = .*/expected_pgaudit_log = ddl,bogus
 bad_conf badline 's/^port = 5432/port 5432/' "expected 'key = value'"
 bad_conf iamprefer 's/^auth = pgpass/auth = iam/; s/^sslmode = require/sslmode = prefer/' "auth = iam needs sslmode"
 bad_conf badtz 's/^display_tz = .*/display_tz = Mars\/Olympus/' "display_tz"
+bad_conf badsev2 's/^severity_write = HIGH/severity_write = CRITICAL/' "severity_write"
+bad_conf badmax 's/^max_objects_listed = 5/max_objects_listed = 0/' "max_objects_listed"
+bad_conf badpubexec 's/^public_execute = yes/public_execute = maybe/' "public_execute"
 bad_conf emptyuser 's/^user = .*/user =/' "must not be empty"
 sed -E 's/^port = 5432 *$/port = 5433   # comment after a value/' "$CONF" >"$T/trail.conf"
 run trail --check-conf --conf "$T/trail.conf"; grep -E '^  port +5433 ' "$OUT/trail.out" >/dev/null && ok || bad "trailing # comment ignored"
@@ -95,6 +98,7 @@ start_server() { "$PG_BINDIR/pg_ctl" -D "$DATA" -l "$T/server.log" -w -t 60 rest
 write_server_conf; start_server || { cat "$T/server.log"; exit 1; }
 export PGHOST=$SOCK PGPORT=$PORT PGUSER=postgres
 psql -X -q -v ON_ERROR_STOP=1 -f "$ROOT/tests/fixture.sql" || { echo "fixture failed" >&2; exit 1; }
+psql -X -q -d postgres -f "$ROOT/tests/fixture_db.sql" 2>"$T/fixture_db.err" || { cat "$T/fixture_db.err" >&2; echo "database fixture failed" >&2; exit 1; }
 unset PGHOST PGPORT PGUSER
 printf '127.0.0.1:%s:*:secaudit_ro:auditpw\n127.0.0.1:%s:*:iam_audit:FAKETOKEN123\n127.0.0.1:%s:*:plain_ro:plainpw\n' "$PORT" "$PORT" "$PORT" >"$T/pgpass"; chmod 600 "$T/pgpass"
 
@@ -113,7 +117,7 @@ grep -q '^Output (2 files):' "$OUT/a1.err" && grep -qx "  $H" "$OUT/a1.err" && g
 grep -q 'mode: --db orders' "$OUT/a1.err" && ok || bad "console shows mode"
 grep -qE 'findings: [0-9]+ \(HIGH [0-9]+, MEDIUM [0-9]+, LOW [0-9]+\)' "$OUT/a1.err" && ok || bad "console findings line"
 jqok "csv has the 22 sample columns" "$C" '.[0] | keys | length == 22'
-jqok "server rows say (server) in the Database column" "$C" 'all(.[]; .database == "(server)")'
+jqok "server rows say (server) in the Database column, database rows name the database" "$C" 'all(.[] | select(.check | IN("Superusers and rds_superuser members", "Roles with CREATEROLE or CREATEDB", "Login roles with no password expiry", "Key settings")); .database == "(server)") and all(.[] | select(.check | IN("Write privileges", "DDL (CREATE on schema, ownership)", "Objects owned by personal logins", "Grants to PUBLIC", "Default privileges")); .database == "orders")'
 jqok "hidden roles are never listed (rdsadmin, rds_*, pg_*)" "$C" 'all(.[]; (.role | test("^(rdsadmin|rdsrepladmin|rds_|pg_)") | not))'
 jqok "rdsXhelper is not hidden by rds_* (the _ is literal)" "$C" 'any(.[]; .role == "rdsxhelper")'
 jqok "superusers: postgres is a superuser, expected" "$C" 'any(.[]; .check | startswith("Superusers")) and any(.[]; (.check | startswith("Superusers")) and .role == "postgres" and .rolsuper == "yes" and .expected == "yes" and .severity == "HIGH")'
@@ -157,7 +161,8 @@ grep -q 'Generated 20[0-9-]* [0-9:]* UTC &middot; 20[0-9-]* [0-9:]* IST' <<<"$HE
 grep -q 'hidden roles: rdsadmin, rdsrepladmin, rds_\*, pg_\*' <<<"$HEAD" && ok || bad "HTML header lists hidden roles"
 ! grep -qE 'decoy' "$H" "$C" && ok || bad "patterns with * are not expanded by the shell (decoy file names leaked)"
 grep -q 'database orders' <<<"$HEAD" && ok || bad "HTML header names the database scope"
-grep -c '<section id=' "$H" | grep -qx 4 && ok || bad "HTML: four check sections"
+grep -c '<section id=' "$H" | grep -qx 9 && ok || bad "HTML: nine check sections"
+! grep -q 'not part of this version' "$H" && ok || bad "HTML: no leftover 'not part of this version' note"
 grep -q 'prefers-color-scheme: dark' "$H" && ok || bad "HTML: dark mode CSS"
 grep -q '<option value="UNEXP">' "$H" && ok || bad "HTML: filter present"
 python3 - "$H" >/dev/null 2>&1 <<'PY' && ok || bad "HTML: tags balance"
@@ -181,6 +186,66 @@ run a2 --server "$SOCK" --user postgres --all-dbs --conf "$T/test.conf" --sslmod
 grep -q 'databases: 4 (inventory, orders, payments, postgres); skipped: rdsadmin, template0, template1' "$OUT/a2.err" && ok || bad "--all-dbs lists databases, skips template0/1, rdsadmin and no-connect databases" "$(grep databases: "$OUT/a2.err")"
 H2=$(ls "$OUT"/reports/*.html | head -n1)
 grep -q 'all databases (inventory, orders, payments, postgres)' "$H2" && ok || bad "HTML header lists the databases"
+grep -q '<select id="f-db"' "$H2" && grep -q '<option value="payments">payments</option>' "$H2" && ok || bad "HTML has a database filter with --all-dbs"
+grep -q 'data-db="orders"' "$H2" && ok || bad "HTML rows carry their database"
+grep -q 'database orders: write [0-9]*, ddl [0-9]*, personal owners [0-9]*, public grants [0-9]*, default privs [0-9]*' "$OUT/a2.err" && ok || bad "console: one summary line per database"
+! grep -qiE 'bulk\.t[0-9]|dev_ramesh' <<<"$(sed -n '/<header>/,/<\/header>/p' "$H2")" && ok || bad "header has no findings data"
+cp "$H2" "$T/all_dbs.html"
+C2=$(ls "$OUT"/reports/*.csv | head -n1)
+
+echo "== per-database checks"
+DBCHK='"Write privileges", "DDL (CREATE on schema, ownership)", "Objects owned by personal logins", "Grants to PUBLIC", "Default privileges"'
+jqok "every database is audited: rows exist for orders, payments, inventory and postgres" "$C2" '[.[] | select(.check == "Write privileges") | .database] | unique == ["inventory", "orders", "payments", "postgres"]'
+jqok "database column names the database; locked_db is not audited" "$C2" "all(.[] | select(.check | IN($DBCHK)); .database | IN(\"orders\", \"payments\", \"inventory\", \"postgres\"))"
+jqok "privileged roles (superuser, rds_superuser members) are not repeated per database" "$C2" "all(.[] | select(.check | IN($DBCHK)); .role | IN(\"postgres\", \"dba_manideep\", \"dba_oncall\", \"app_orders\", \"team_admins\", \"dev_nested\") | not)"
+jqok "hidden roles and the objects they own never appear" "$C2" "all(.[] | select(.check | IN($DBCHK)); (.role | test(\"^(rds|pg_)\") | not) and (.object | contains(\"aws_internal\") | not) and (.how_granted | contains(\"rds_helper\") | not))"
+echo "-- write privileges"
+jqok "write: personal login dev_ramesh has direct INSERT, UPDATE, DELETE, TRUNCATE on app tables, HIGH, not expected" "$C2" 'any(.[]; .check == "Write privileges" and .database == "orders" and .role == "dev_ramesh" and .schema == "app" and (.object | contains("app.orders")) and .privilege == "INSERT, UPDATE, DELETE, TRUNCATE" and .how_granted == "direct" and .severity == "HIGH" and .expected == "no")'
+jqok "write: expected service role app_inv is listed, tagged yes, LOW" "$C2" 'any(.[]; .check == "Write privileges" and .database == "orders" and .role == "app_inv" and .expected == "yes" and .severity == "LOW")'
+jqok "write: read-only role readonly_bi with DELETE is HIGH" "$C2" 'any(.[]; .check == "Write privileges" and .database == "orders" and .role == "readonly_bi" and .privilege == "DELETE" and .severity == "HIGH" and .expected == "no")'
+jqok "write: a role holding the right on every table of a schema reads \"all tables in inv\"" "$C2" 'any(.[]; .check == "Write privileges" and .database == "inventory" and .role == "readonly_bi" and .object == "all tables in inv")'
+jqok "write: group payments_rw is listed (direct), contractor_anita inherits through it" "$C2" 'any(.[]; .check == "Write privileges" and .database == "payments" and .role == "payments_rw" and .how_granted == "direct" and .privilege == "INSERT, UPDATE") and any(.[]; .check == "Write privileges" and .database == "payments" and .role == "contractor_anita" and .how_granted == "inherited (payments_rw)" and .severity == "HIGH")'
+jqok "write: NOINHERIT member dev_noinherit does not inherit, so is not listed" "$C2" "all(.[] | select(.check | IN($DBCHK)); .role != \"dev_noinherit\")"
+jqok "write: the owner holds write by default (etl_loader on ledger, expected)" "$C2" 'any(.[]; .check == "Write privileges" and .database == "payments" and .role == "etl_loader" and (.object | contains("public.ledger")) and .expected == "yes" and .severity == "LOW")'
+jqok "write: member of pg_write_all_data is listed in every database" "$C2" '[.[] | select(.check == "Write privileges" and .role == "etl_bulk" and .how_granted == "inherited (pg_write_all_data)") | .database] | sort == ["inventory", "orders", "payments", "postgres"]'
+jqok "write: PUBLIC is never listed as a role in this check (see Grants to PUBLIC)" "$C2" 'all(.[] | select(.check == "Write privileges"); .role != "PUBLIC")'
+echo "-- DDL and ownership"
+jqok "ddl: dev_ramesh can CREATE in schema app, HIGH" "$C2" 'any(.[]; (.check | startswith("DDL")) and .database == "orders" and .role == "dev_ramesh" and .object_type == "schema" and .object == "app" and .privilege == "CREATE" and .severity == "HIGH")'
+jqok "ddl: schema owner app_inv shown as OWNER, expected, LOW" "$C2" 'any(.[]; (.check | startswith("DDL")) and .database == "orders" and .role == "app_inv" and .object == "app" and .privilege == "OWNER" and .expected == "yes" and .severity == "LOW")'
+jqok "ddl: contractor_anita has CREATE on public in payments" "$C2" 'any(.[]; (.check | startswith("DDL")) and .database == "payments" and .role == "contractor_anita" and .object == "public" and .privilege == "CREATE")'
+jqok "ddl: object ownership by a service role is listed (etl_loader owns ledger)" "$C2" 'any(.[]; (.check | startswith("DDL")) and .database == "payments" and .role == "etl_loader" and .privilege == "OWNER" and .how_granted == "ownership" and (.object | contains("public.ledger")))'
+jqok "ddl: objects owned by personal logins are not repeated under DDL" "$C2" 'all(.[] | select(.check | startswith("DDL")); (.object_type == "schema") or (.role | test("^(dev_|contractor_)") | not))'
+echo "-- objects owned by personal logins"
+jqok "owners: dev_ramesh owns app.scratch_orders and app.tmp_fix_2025, HIGH" "$C2" 'any(.[]; .check == "Objects owned by personal logins" and .database == "orders" and .role == "dev_ramesh" and .object_type == "table" and (.object | contains("app.scratch_orders") and contains("app.tmp_fix_2025")) and .severity == "HIGH")'
+jqok "owners: a long list is cut at max_objects_listed with +N more (5 names, +3 more)" "$C2" 'any(.[]; .check == "Objects owned by personal logins" and (.object | endswith("bulk.t5, +3 more")) and (.object | contains("bulk.t6") | not))'
+jqok "owners: personal schema owner is listed" "$C2" 'any(.[]; .check == "Objects owned by personal logins" and .object_type == "schema" and .object == "bulk" and .role == "dev_ramesh")'
+jqok "owners: contractor_anita owns payments.public.anita_backup" "$C2" 'any(.[]; .check == "Objects owned by personal logins" and .database == "payments" and .role == "contractor_anita" and (.object | contains("public.anita_backup")))'
+jqok "owners: service roles (app_inv, etl_loader) are not personal" "$C2" 'all(.[] | select(.check == "Objects owned by personal logins"); .role | IN("dev_ramesh", "contractor_anita"))'
+echo "-- grants to PUBLIC"
+jqok "public: CREATE on the public schema is HIGH" "$C2" 'any(.[]; .check == "Grants to PUBLIC" and .database == "orders" and .object_type == "schema" and .object == "public" and .privilege == "CREATE" and .severity == "HIGH" and .role == "PUBLIC")'
+jqok "public: the usual USAGE on schema public alone is not a finding, USAGE on another schema is" "$C2" 'all(.[]; .check != "Grants to PUBLIC" or .object != "public" or .privilege != "USAGE") and any(.[]; .check == "Grants to PUBLIC" and .object == "inv" and .privilege == "USAGE")'
+jqok "public: table SELECT granted to PUBLIC is MEDIUM" "$C2" 'any(.[]; .check == "Grants to PUBLIC" and .database == "payments" and (.object | contains("public.ledger")) and .privilege == "SELECT" and .severity == "MEDIUM")'
+jqok "public: function EXECUTE by default is listed as PUBLIC (default)" "$C2" 'any(.[]; .check == "Grants to PUBLIC" and .database == "orders" and .privilege == "EXECUTE" and .how_granted == "PUBLIC (default)" and (.object | contains("app.price_lookup()")))'
+jqok "public: explicit GRANT EXECUTE is listed, REVOKEd function is not" "$C2" 'any(.[]; .check == "Grants to PUBLIC" and .database == "inventory" and .how_granted == "PUBLIC" and (.object | contains("inv.open_fn()"))) and all(.[] | select(.check == "Grants to PUBLIC"); (.object | contains("private_fn")) | not)'
+jqok "public: sequence USAGE is listed" "$C2" 'any(.[]; .check == "Grants to PUBLIC" and .object_type == "sequence" and .privilege == "USAGE")'
+jqok "public: extension functions (pg_stat_statements) are left out" "$C2" 'all(.[]; (.object | contains("pg_stat_statements")) | not)'
+echo "-- default privileges"
+jqok "defaults: INSERT, UPDATE, DELETE to PUBLIC is HIGH" "$C2" 'any(.[]; .check == "Default privileges" and .database == "orders" and (.how_granted | contains("grantee PUBLIC")) and .privilege == "INSERT, UPDATE, DELETE" and .severity == "HIGH" and .expected == "no")'
+jqok "defaults: ALL to a personal login is MEDIUM, not expected" "$C2" 'any(.[]; .check == "Default privileges" and (.how_granted | contains("grantee dev_ramesh")) and .privilege == "ALL" and .severity == "MEDIUM" and .expected == "no")'
+jqok "defaults: SELECT to readonly_bi is LOW and expected (expected_readers)" "$C2" 'any(.[]; .check == "Default privileges" and .database == "orders" and (.how_granted | contains("grantee readonly_bi")) and .severity == "LOW" and .expected == "yes")'
+jqok "defaults: a default without a schema reads \"in any schema\"" "$C2" 'any(.[]; .check == "Default privileges" and .database == "payments" and (.object | endswith("in any schema")) and .role == "etl_loader")'
+jqok "defaults: hidden grantee (rds_helper) is not listed" "$C2" 'all(.[] | select(.check == "Default privileges"); .how_granted | contains("rds_helper") | not)'
+echo "-- settings change the result"
+rm -rf "$OUT/reports"
+sed -E 's|^expected_writers = .*|expected_writers = dev_*,app_*|; s|^hidden_schemas = .*|hidden_schemas = pg_catalog,information_schema,pg_toast,pg_temp_*,pg_toast_temp_*,bulk|; s|^public_execute = .*|public_execute = no|; s|^max_objects_listed = .*|max_objects_listed = 1|; s|^severity_public_schema_create = .*|severity_public_schema_create = LOW|; s|^severity_expected = .*|severity_expected = MEDIUM|' "$T/test.conf" >"$T/alt2.conf"
+run f1 --server "$SOCK" --user postgres --db orders --conf "$T/alt2.conf" --sslmode disable
+F=$(ls "$OUT"/reports/*.csv | head -n1)
+jqok "expected_writers = dev_*: dev_ramesh rows are expected and use severity_expected" "$F" 'all(.[] | select(.check == "Write privileges" and .role == "dev_ramesh"); .expected == "yes" and .severity == "MEDIUM")'
+jqok "hidden_schemas hides the bulk schema everywhere" "$F" 'all(.[]; (.object | test("bulk")) | not)'
+jqok "public_execute = no leaves function EXECUTE out" "$F" 'all(.[]; .privilege != "EXECUTE")'
+jqok "max_objects_listed = 1 cuts the list" "$F" 'any(.[]; .check == "Objects owned by personal logins" and (.object | endswith("+1 more")))'
+jqok "severity_public_schema_create = LOW applies" "$F" 'any(.[]; .check == "Grants to PUBLIC" and .privilege == "CREATE" and .severity == "LOW")'
+rm -rf "$OUT/reports"
 run a3 --server "$SOCK" --user postgres --db nosuchdb --conf "$T/test.conf" --sslmode disable
 [[ $(rc a3) == 3 ]] && grep -q 'nosuchdb' "$OUT/a3.err" && ok || bad "unknown database exit 3" "$(cat "$OUT/a3.err")"
 
@@ -195,11 +260,22 @@ B=$(ls "$OUT"/reports/*.csv | head -n1)
 jqok "limited login: password presence unknown, roles shown as password (assumed)" "$B" 'any(.[]; .role == "dev_ramesh" and .auth == "password (assumed)")'
 jqok "limited login: no-password role listed because pg_authid is not readable" "$B" 'any(.[]; (.check | startswith("Login roles")) and .role == "nopass_cert")'
 jqok "limited login: settings visible through pg_read_all_settings" "$B" 'any(.[]; .setting == "ssl" and .status == "OK")'
+jqok "limited login: per-database checks work without superuser" "$B" 'any(.[]; .check == "Write privileges" and .database == "postgres")'
 rm -rf "$OUT/reports"
 PGPASSFILE=$T/pgpass run b1p --server 127.0.0.1 --user plain_ro --db postgres --conf "$T/test.conf"
 [[ $(rc b1p) == 0 ]] && ok || bad "run b1p (login without pg_read_all_settings) exit 0" "$(cat "$OUT/b1p.err")"
 P=$(ls "$OUT"/reports/*.csv | head -n1)
 jqok "no pg_read_all_settings: shared_preload_libraries is N/A (not an error, not a finding)" "$P" 'any(.[]; .setting == "shared_preload_libraries" and .status == "N/A" and .severity == "") and any(.[]; .setting == "ssl" and .status == "OK")'
+rm -rf "$OUT/reports"
+rm -rf "$OUT/reports"
+psql -X -q -h "$SOCK" -p "$PORT" -U postgres -d postgres -c "REVOKE CONNECT ON DATABASE inventory FROM PUBLIC"
+PGPASSFILE=$T/pgpass run b6 --server 127.0.0.1 --user secaudit_ro --all-dbs --conf "$T/test.conf"
+psql -X -q -h "$SOCK" -p "$PORT" -U postgres -d postgres -c "GRANT CONNECT ON DATABASE inventory TO PUBLIC"
+[[ $(rc b6) == 5 ]] && ok || bad "a database that cannot be opened: reports written, exit 5" "rc=$(rc b6) $(cat "$OUT/b6.err")"
+B6=$(ls "$OUT"/reports/*.csv | head -n1)
+jqok "not audited: the other databases are still audited" "$B6" 'any(.[]; .check == "Write privileges" and .database == "orders") and all(.[]; .database != "inventory")'
+grep -q 'inventory' "$OUT/b6.err" && grep -q "NOT AUDITED" "$OUT/b6.err" && ok || bad "console names the database that was not audited" "$(cat "$OUT/b6.err")"
+grep -q 'class="warnbox"' "$(ls "$OUT"/reports/*.html | head -n1)" && grep -q 'Not audited' "$(ls "$OUT"/reports/*.html | head -n1)" && ok || bad "HTML warns about the database that was not audited"
 rm -rf "$OUT/reports"
 PGPASSFILE=/nonexistent PGPASSWORD=auditpw run b2 --server 127.0.0.1 --user secaudit_ro --db postgres --conf "$T/test.conf"
 [[ $(rc b2) == 0 ]] && ok || bad "run b2 (PGPASSWORD env) exit 0" "$(cat "$OUT/b2.err")"
