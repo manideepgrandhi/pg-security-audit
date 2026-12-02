@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PostgreSQL security audit - sockA - 2026-12-02 06:54:57 UTC</title>
+<style>
+:root {
+  --bg: #f5f6f8;
+  --fg: #1f2933;
+  --muted: #52606d;
+  --header: #232f3e;
+  --header-fg: #fff;
+  --header-sub: #c9d1d9;
+  --card: #fff;
+  --border: #e6e9ee;
+  --th: #f0f3f7;
+  --shadow: 0 1px 3px rgba(0,0,0,.12);
+  --high: #c62828;
+  --med: #e08a00;
+  --low: #5c6bc0;
+  --ok: #2e7d32;
+  --link: #1f5fa8;
+  --exp-yes: #137333;
+  --hover: #eef2f7;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1b1f24;
+    --fg: #e6e9ee;
+    --muted: #9aa5b1;
+    --header: #12151a;
+    --header-fg: #f4f6f8;
+    --header-sub: #9aa5b1;
+    --card: #242a31;
+    --border: #3a424c;
+    --th: #2c333c;
+    --shadow: 0 1px 3px rgba(0,0,0,.45);
+    --link: #7eb0e4;
+          --exp-yes: #7bc47f;
+    --hover: #2c333c;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 13px;
+}
+header {
+  background: var(--header);
+  color: var(--header-fg);
+  padding: 16px 26px;
+}
+header h1 { margin: 0; font-size: 21px; font-weight: 650; }
+header p { margin: 4px 0 0; color: var(--header-sub); font-size: 13px; }
+main { padding: 16px 26px 40px; }
+.cards { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 12px; }
+.card {
+  background: var(--card);
+  border-radius: 8px;
+  padding: 10px 14px;
+  min-width: 140px;
+  box-shadow: var(--shadow);
+  border-left: 5px solid #c3cad3;
+  text-decoration: none;
+  color: inherit;
+  display: block;
+}
+a.card:hover, a.card:focus-visible { background: var(--hover); box-shadow: 0 0 0 2px #232f3e33, var(--shadow); }
+.card .v { font-size: 24px; font-weight: 700; line-height: 1.15; }
+.card .l { font-size: 12.5px; font-weight: 600; margin-top: 2px; }
+.card .s { font-size: 11.5px; color: var(--muted); margin-top: 2px; max-width: 260px; }
+.card.c-tot { border-left-color: #232f3e; }
+.card.c-bad { border-left-color: var(--high); }
+.card.c-bad .v { color: var(--high); }
+.card.c-warn { border-left-color: var(--med); }
+.card.c-warn .v { color: #b26a00; }
+.card.c-info { border-left-color: var(--low); }
+.card.c-info .v { color: var(--low); }
+.card.c-ok { border-left-color: var(--ok); }
+.card.c-ok .v { color: var(--ok); }
+.card.chk { min-width: 200px; }
+h2 { font-size: 16px; margin: 22px 0 6px; }
+h2 .count {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--th);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 1px 8px;
+  margin-left: 8px;
+  color: var(--muted);
+  vertical-align: middle;
+}
+.desc { color: var(--muted); margin: 0 0 8px; }
+.twrap { overflow-x: auto; }
+table {
+  border-collapse: collapse;
+  background: var(--card);
+  font-size: 12.5px;
+  box-shadow: var(--shadow);
+  margin-bottom: 8px;
+  width: max-content;
+  min-width: 100%;
+}
+th, td {
+  padding: 6px 8px;
+  text-align: left;
+  vertical-align: top;
+  border-top: 1px solid var(--border);
+  white-space: nowrap;
+}
+th {
+  background: var(--th);
+  font-weight: 650;
+  border-top: none;
+  position: sticky;
+  top: 0;
+}
+td.notes { white-space: normal; max-width: 280px; }
+td.wrap { white-space: normal; max-width: 230px; overflow-wrap: anywhere; }
+td.ok { color: var(--ok); font-weight: 600; }
+td.bad { color: var(--high); font-weight: 600; }
+td.exp-yes { color: var(--exp-yes); }
+td.exp-no { color: var(--muted); }
+.sev {
+  display: inline-block;
+  min-width: 52px;
+  padding: 1px 7px;
+  border-radius: 10px;
+  font-weight: 700;
+  font-size: 11px;
+  text-align: center;
+  color: #fff;
+}
+.sev.high { background: var(--high); }
+.sev.med { background: var(--med); }
+.sev.low { background: var(--low); }
+.sev.ok { background: var(--ok); }
+.sev.na { background: #7b8794; }
+tr.sev-high td { background: color-mix(in srgb, var(--high) 7%, var(--card)); }
+tr.sev-medium td { background: color-mix(in srgb, var(--med) 7%, var(--card)); }
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin: 6px 0 14px;
+}
+.toolbar label { color: var(--muted); font-size: 12.5px; }
+.toolbar select + label { margin-left: 8px; }
+.toolbar select {
+  font-size: 13px;
+  padding: 4px 6px;
+  background: var(--card);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+.hint { color: var(--muted); font-size: 12.5px; margin: 0 0 10px; }
+#findings { scroll-margin-top: 8px; }
+section.sec { scroll-margin-top: 8px; }
+tr.hide { display: none; }
+.warnbox { background: color-mix(in srgb, var(--med) 14%, var(--card)); border: 1px solid var(--med); border-radius: 6px; padding: 6px 10px; margin: 0 0 10px; }
+@media (max-width: 700px) {
+  header, main { padding-left: 12px; padding-right: 12px; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>PostgreSQL security and permissions audit</h1>
+  <p>Generated 2026-12-02 06:54:57 UTC &middot; 2026-12-02 12:24:57 IST &middot; orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432 &middot; PostgreSQL 15.20 (Debian 15.20-1.pgdg13+1) &middot; all databases (inventory, orders, payments, postgres) &middot; read-only &middot; hidden roles: rdsadmin, rdsrepladmin, rds_*, pg_*</p>
+</header>
+<main>
+  <div class="cards"><div class="card c-tot"><div class="v">1</div><div class="l">Server</div><div class="s">sockA</div></div><div class="card c-tot"><div class="v">4</div><div class="l">Databases</div><div class="s">inventory, orders, payments, postgres</div></div><div class="card c-tot"><div class="v">75</div><div class="l">Findings</div><div class="s">3 HIGH tagged expected</div></div><div class="card c-bad"><div class="v">28</div><div class="l">HIGH</div><div class="s">25 unexpected, 3 expected</div></div><div class="card c-warn"><div class="v">33</div><div class="l">MEDIUM</div><div class="s"></div></div><div class="card c-info"><div class="v">14</div><div class="l">LOW</div><div class="s"></div></div></div>
+  <p class="hint">Expected access (the expected_* lists in pg_audit.conf) is still listed, with the same severity, and tagged Expected = yes. Cards jump to the matching section. For per-database checks the expected_* lists are expected_writers and expected_readers.</p>
+  <div class="toolbar"><label for="f-sev">Show</label><select id="f-sev" aria-label="Filter findings"><option value="">All rows</option><option value="HIGH">HIGH only</option><option value="MEDIUM">MEDIUM only</option><option value="LOW">LOW only</option><option value="UNEXP">Unexpected only</option></select><label for="f-db">Database</label><select id="f-db" aria-label="Filter by database"><option value="">All databases</option><option value="inventory">inventory</option><option value="orders">orders</option><option value="payments">payments</option><option value="postgres">postgres</option></select></div>
+  <h2>Findings by check</h2>
+  <div class="cards"><a class="card c-bad chk" href="#superusers"><div class="v">7</div><div class="l">Superusers and rds_superuser members</div><div class="s">7 HIGH</div></a><a class="card c-warn chk" href="#createrole"><div class="v">5</div><div class="l">Roles with CREATEROLE or CREATEDB</div><div class="s">5 MEDIUM</div></a><a class="card c-warn chk" href="#expiry"><div class="v">20</div><div class="l">Login roles with no password expiry</div><div class="s">1 LOW, 19 MEDIUM</div></a><a class="card c-bad chk" href="#settings"><div class="v">4</div><div class="l">Key settings</div><div class="s">4 finding(s) of 6 checked</div></a><a class="card c-bad chk" href="#write"><div class="v">14</div><div class="l">Write privileges</div><div class="s">11 HIGH, 3 LOW</div></a><a class="card c-bad chk" href="#ddl"><div class="v">11</div><div class="l">DDL (CREATE on schema, ownership)</div><div class="s">3 HIGH, 8 LOW</div></a><a class="card c-bad chk" href="#owners"><div class="v">4</div><div class="l">Objects owned by personal logins</div><div class="s">4 HIGH</div></a><a class="card c-bad chk" href="#public"><div class="v">6</div><div class="l">Grants to PUBLIC</div><div class="s">1 HIGH, 5 MEDIUM</div></a><a class="card c-bad chk" href="#defaults"><div class="v">4</div><div class="l">Default privileges</div><div class="s">1 HIGH, 2 LOW, 1 MEDIUM</div></a></div>
+<section id="superusers" class="sec"><h2>Superusers and rds_superuser members <span class="count">7 findings</span></h2><p class="desc">Roles that are superuser or members of rds_superuser. Roles matching hidden_roles are left out.</p><div class="twrap"><table><thead><tr><th>Role</th><th>Can login</th><th>rolsuper</th><th>Member of</th><th>Expected</th><th>Notes</th><th>Severity</th><th>Database</th></tr></thead><tbody><tr class="sev-high" data-srv="" data-db="(server)" data-sev="HIGH" data-exp="no" data-f="1"><td>=HYPERLINK(&quot;http://x&quot;,&quot;y&quot;)</td><td>yes</td><td>no</td><td>rds_superuser</td><td class="exp-no">no</td><td class="notes">rds_superuser member; not in expected_superusers</td><td class="c-sev"><span class="sev high">HIGH</span></td><td>(server)</td></tr><tr class="sev-high" data-srv="" data-db="(server)" data-sev="HIGH" data-exp="no" data-f="1"><td>app_orders</td><td>yes</td><td>no</td><td>rds_superuser</td><td class="exp-no">no</td><td class="notes">rds_superuser member; not in expected_superusers</td><td class="c-sev"><span class="sev high">HIGH</span></td><td>(server)</td></tr><tr class="sev-high is-expected" data-srv="" data-db="(server)" data-sev="HIGH" data-exp="yes" data-f="1"><td>dba_manideep</td><td>yes</td><td>no</td><td>rds_superuser</td><td class="exp-yes">yes</td><td class="notes">rds_superuser member; listed in expected_superusers</td><td class="c-sev"><span class="sev high">HIGH</span></td><td>(server)</td></tr><tr class="sev-high is-expected" data-srv="" data-db="(server)" data-sev="HIGH" data-exp="yes" data-f="1"><td>dba_oncall</td><td>yes</td><td>no</td><td>rds_superuser</td><td class="exp-yes">yes</td><td class="notes">rds_superuser member; listed in expected_superusers</td><td class="c-sev"><span class="sev high">HIGH</span></td><td>(server)</td></tr><tr class="sev-high" data-srv="" data-db="(server)" data-sev="HIGH" data-exp="no" data-f="1"><td>dev_nested</td><td>yes</td><td>no</td><td>rds_superuser</td><td class="exp-no">no</td><td class="notes">rds_superuser member; not in expected_superusers; personal login</td><td class="c-sev"><span class="sev high">HIGH</span></td><td>(server)</td></tr><tr class="sev-high is-expected" data-srv="" data-db="(server)" data-sev="HIGH" data-exp="yes" data-f="1"><td>postgres</td><td>yes</td><td>yes</td><td></td><td class="exp-yes">yes</td><td class="notes">superuser; listed in expected_superusers</td><td class="c-sev"><span class="sev high">HIGH</span></td><td>(server)</td></tr><tr class="sev-high" data-srv="" data-db="(server)" data-sev="HIGH" data-exp="no" data-f="1"><td>team_admins</td><td>no</td><td>no</td><td>rds_superuser</td><td class="exp-no">no</td><td class="notes">rds_superuser member; not in expected_superusers</td><td class="c-sev"><span class="sev high">HIGH</span></td><td>(server)</td></tr></tbody></table></div></section>
+<section id="createrole" class="sec"><h2>Roles with CREATEROLE or CREATEDB <span class="count">5 findings</span></h2><p class="desc">Roles that can create roles or databases.</p><div class="twrap"><table><thead><tr><th>Role</th><th>Can login</th><th>Privilege</th><th>Expected</th><th>Notes</th><th>Severity</th><th>Database</th></tr></thead><tbody><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>&lt;script&gt;alert(1)&lt;/script&gt;</td><td>yes</td><td>CREATEDB</td><td class="exp-no">no</td><td class="notes">not in expected_createrole</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium is-expected" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="yes" data-f="1"><td>dba_manideep</td><td>yes</td><td>CREATEROLE, CREATEDB</td><td class="exp-yes">yes</td><td class="notes">listed in expected_createrole</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>deploy_bot</td><td>yes</td><td>CREATEDB</td><td class="exp-no">no</td><td class="notes">not in expected_createrole</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium is-expected" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="yes" data-f="1"><td>postgres</td><td>yes</td><td>CREATEROLE, CREATEDB</td><td class="exp-yes">yes</td><td class="notes">listed in expected_createrole</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>rdsxhelper</td><td>yes</td><td>CREATEDB</td><td class="exp-no">no</td><td class="notes">not in expected_createrole</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr></tbody></table></div></section>
+<section id="expiry" class="sec"><h2>Login roles with no password expiry <span class="count">20 findings</span></h2><p class="desc">Login roles whose rolvaliduntil is null or infinity. Roles with an expiry date are left out. IAM roles are listed at the lower severity.</p><div class="twrap"><table><thead><tr><th>Role</th><th>Can login</th><th>Auth</th><th>Valid until</th><th>Expected</th><th>Notes</th><th>Severity</th><th>Database</th></tr></thead><tbody><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>-lead</td><td>yes</td><td>password</td><td>null</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is null</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>0123</td><td>yes</td><td>password</td><td>null</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is null</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>2026-12-31</td><td>yes</td><td>password</td><td>null</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is null</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>&lt;script&gt;alert(1)&lt;/script&gt;</td><td>yes</td><td>password</td><td>null</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is null</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>=HYPERLINK(&quot;http://x&quot;,&quot;y&quot;)</td><td>yes</td><td>password</td><td>null</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is null</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>app_inv</td><td>yes</td><td>password</td><td>null</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is null</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-low is-expected" data-srv="" data-db="(server)" data-sev="LOW" data-exp="yes" data-f="1"><td>app_payments</td><td>yes</td><td>IAM</td><td>null</td><td class="exp-yes">yes</td><td class="notes">IAM authentication (rds_iam); rolvaliduntil is null</td><td class="c-sev"><span class="sev low">LOW</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>dba_manideep</td><td>yes</td><td>password</td><td>null</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is null</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>dba_oncall</td><td>yes</td><td>password</td><td>null</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is null</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>deploy_bot</td><td>yes</td><td>password</td><td>infinity</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is infinity</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>dev_nested</td><td>yes</td><td>password</td><td>null</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is null; personal login</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>dev_noinherit</td><td>yes</td><td>password</td><td>null</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is null; personal login</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>dev_ramesh</td><td>yes</td><td>password</td><td>null</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is null; personal login</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>etl_bulk</td><td>yes</td><td>password</td><td>null</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is null</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>etl_loader</td><td>yes</td><td>password</td><td>null</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is null</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>iam_audit</td><td>yes</td><td>password</td><td>null</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is null</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>plain_ro</td><td>yes</td><td>password</td><td>null</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is null</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>rdsxhelper</td><td>yes</td><td>password</td><td>null</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is null</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>readonly_bi</td><td>yes</td><td>password</td><td>null</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is null</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="no" data-f="1"><td>secaudit_ro</td><td>yes</td><td>password</td><td>null</td><td class="exp-no">no</td><td class="notes">password authentication; rolvaliduntil is null</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr></tbody></table></div></section>
+<section id="settings" class="sec"><h2>Key settings <span class="count">4 findings</span></h2><p class="desc">SSL, connection logging and pgaudit, read from the live server. Passing settings are shown so you can see the current values.</p><div class="twrap"><table><thead><tr><th>Setting</th><th>Current value</th><th>Expected value</th><th>Status</th><th>Notes</th><th>Severity</th><th>Database</th></tr></thead><tbody><tr class="sev-high" data-srv="" data-db="(server)" data-sev="HIGH" data-exp="" data-f="1"><td>ssl</td><td>off</td><td>on</td><td class="bad">FAIL</td><td class="notes">SSL is off</td><td class="c-sev"><span class="sev high">HIGH</span></td><td>(server)</td></tr><tr class="sev-na" data-srv="" data-db="(server)" data-sev="" data-exp="" data-f="0"><td>rds.force_ssl</td><td></td><td>1</td><td class="">N/A</td><td class="notes">not available on this server or not visible to this login</td><td class="c-sev"><span class="sev na">N/A</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="" data-f="1"><td>log_connections</td><td>off</td><td>on</td><td class="bad">FAIL</td><td class="notes">Connection logging is off</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="" data-f="1"><td>log_disconnections</td><td>off</td><td>on</td><td class="bad">FAIL</td><td class="notes">Disconnection logging is off</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr><tr class="sev-ok" data-srv="" data-db="(server)" data-sev="" data-exp="" data-f="0"><td>shared_preload_libraries</td><td>pgaudit</td><td>pgaudit loaded</td><td class="ok">OK</td><td class="notes">pgaudit is loaded</td><td class="c-sev"><span class="sev ok">OK</span></td><td>(server)</td></tr><tr class="sev-medium" data-srv="" data-db="(server)" data-sev="MEDIUM" data-exp="" data-f="1"><td>pgaudit.log</td><td>ddl</td><td>ddl, role, write</td><td class="bad">FAIL</td><td class="notes">pgaudit.log does not log: role, write</td><td class="c-sev"><span class="sev med">MEDIUM</span></td><td>(server)</td></tr></tbody></table></div></section>
+<section id="write" class="sec"><h2>Write privileges <span class="count">14 findings</span></h2><p class="desc">INSERT, UPDATE, DELETE or TRUNCATE on tables, views and foreign tables, granted directly or inherited through a group. Superusers and rds_superuser members are covered by the server-level checks. Expected access (expected_writers) is tagged and rated at severity_expected.</p><div class="twrap"><table><thead><tr><th>Database</th><th>Role</th><th>Schema</th><th>Object</th><th>Privilege</th><th>How granted</th><th>Expected</th><th>Notes</th><th>Severity</th></tr></thead><tbody><tr class="sev-low is-expected" data-srv="" data-db="inventory" data-sev="LOW" data-exp="yes" data-f="1"><td>inventory</td><td>app_inv</td><td>inv</td><td class="wrap">all tables in inv</td><td>INSERT, UPDATE, DELETE, TRUNCATE</td><td class="wrap">direct</td><td class="exp-yes">yes</td><td class="notes">listed in expected_writers; 1 table</td><td class="c-sev"><span class="sev low">LOW</span></td></tr><tr class="sev-high" data-srv="" data-db="inventory" data-sev="HIGH" data-exp="no" data-f="1"><td>inventory</td><td>readonly_bi</td><td>inv</td><td class="wrap">all tables in inv</td><td>DELETE</td><td class="wrap">direct</td><td class="exp-no">no</td><td class="notes">not in expected_writers; 1 table</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr><tr class="sev-high" data-srv="" data-db="inventory" data-sev="HIGH" data-exp="no" data-f="1"><td>inventory</td><td>etl_bulk</td><td></td><td class="wrap">all tables (pg_write_all_data)</td><td>INSERT, UPDATE, DELETE</td><td class="wrap">inherited (pg_write_all_data)</td><td class="exp-no">no</td><td class="notes">not in expected_writers; member of pg_write_all_data: can write every table without a grant</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr><tr class="sev-low is-expected" data-srv="" data-db="orders" data-sev="LOW" data-exp="yes" data-f="1"><td>orders</td><td>app_inv</td><td>app</td><td class="wrap">app.customers, app.orders</td><td>INSERT, UPDATE, DELETE, TRUNCATE</td><td class="wrap">direct</td><td class="exp-yes">yes</td><td class="notes">listed in expected_writers; 2 tables</td><td class="c-sev"><span class="sev low">LOW</span></td></tr><tr class="sev-high" data-srv="" data-db="orders" data-sev="HIGH" data-exp="no" data-f="1"><td>orders</td><td>dev_ramesh</td><td>app</td><td class="wrap">app.customers, app.orders, app.scratch_orders, app.tmp_fix_2025</td><td>INSERT, UPDATE, DELETE, TRUNCATE</td><td class="wrap">direct</td><td class="exp-no">no</td><td class="notes">not in expected_writers; personal login; 4 tables</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr><tr class="sev-high" data-srv="" data-db="orders" data-sev="HIGH" data-exp="no" data-f="1"><td>orders</td><td>readonly_bi</td><td>app</td><td class="wrap">app.customers</td><td>DELETE</td><td class="wrap">direct</td><td class="exp-no">no</td><td class="notes">not in expected_writers; 1 table</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr><tr class="sev-high" data-srv="" data-db="orders" data-sev="HIGH" data-exp="no" data-f="1"><td>orders</td><td>dev_ramesh</td><td>bulk</td><td class="wrap">all tables in bulk</td><td>INSERT, UPDATE, DELETE, TRUNCATE</td><td class="wrap">direct</td><td class="exp-no">no</td><td class="notes">not in expected_writers; personal login; 8 tables</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr><tr class="sev-high" data-srv="" data-db="orders" data-sev="HIGH" data-exp="no" data-f="1"><td>orders</td><td>etl_bulk</td><td></td><td class="wrap">all tables (pg_write_all_data)</td><td>INSERT, UPDATE, DELETE</td><td class="wrap">inherited (pg_write_all_data)</td><td class="exp-no">no</td><td class="notes">not in expected_writers; member of pg_write_all_data: can write every table without a grant</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr><tr class="sev-high" data-srv="" data-db="payments" data-sev="HIGH" data-exp="no" data-f="1"><td>payments</td><td>contractor_anita</td><td>public</td><td class="wrap">public.ledger</td><td>INSERT, UPDATE</td><td class="wrap">inherited (payments_rw)</td><td class="exp-no">no</td><td class="notes">not in expected_writers; personal login; 1 table</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr><tr class="sev-high" data-srv="" data-db="payments" data-sev="HIGH" data-exp="no" data-f="1"><td>payments</td><td>contractor_anita</td><td>public</td><td class="wrap">public.anita_backup</td><td>INSERT, UPDATE, DELETE, TRUNCATE</td><td class="wrap">direct</td><td class="exp-no">no</td><td class="notes">not in expected_writers; personal login; 1 table</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr><tr class="sev-low is-expected" data-srv="" data-db="payments" data-sev="LOW" data-exp="yes" data-f="1"><td>payments</td><td>etl_loader</td><td>public</td><td class="wrap">public.ledger, public.not_visible</td><td>INSERT, UPDATE, DELETE, TRUNCATE</td><td class="wrap">direct</td><td class="exp-yes">yes</td><td class="notes">listed in expected_writers; 2 tables</td><td class="c-sev"><span class="sev low">LOW</span></td></tr><tr class="sev-high" data-srv="" data-db="payments" data-sev="HIGH" data-exp="no" data-f="1"><td>payments</td><td>payments_rw</td><td>public</td><td class="wrap">public.ledger</td><td>INSERT, UPDATE</td><td class="wrap">direct</td><td class="exp-no">no</td><td class="notes">not in expected_writers; 1 table</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr><tr class="sev-high" data-srv="" data-db="payments" data-sev="HIGH" data-exp="no" data-f="1"><td>payments</td><td>etl_bulk</td><td></td><td class="wrap">all tables (pg_write_all_data)</td><td>INSERT, UPDATE, DELETE</td><td class="wrap">inherited (pg_write_all_data)</td><td class="exp-no">no</td><td class="notes">not in expected_writers; member of pg_write_all_data: can write every table without a grant</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr><tr class="sev-high" data-srv="" data-db="postgres" data-sev="HIGH" data-exp="no" data-f="1"><td>postgres</td><td>etl_bulk</td><td></td><td class="wrap">all tables (pg_write_all_data)</td><td>INSERT, UPDATE, DELETE</td><td class="wrap">inherited (pg_write_all_data)</td><td class="exp-no">no</td><td class="notes">not in expected_writers; member of pg_write_all_data: can write every table without a grant</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr></tbody></table></div></section>
+<section id="ddl" class="sec"><h2>DDL (CREATE on schema, ownership) <span class="count">11 findings</span></h2><p class="desc">CREATE on a schema, ownership of a schema, and ownership of objects (an owner can ALTER and DROP them). Objects owned by personal logins are listed under their own check.</p><div class="twrap"><table><thead><tr><th>Database</th><th>Role</th><th>Object</th><th>Privilege</th><th>How granted</th><th>Expected</th><th>Notes</th><th>Severity</th></tr></thead><tbody><tr class="sev-low is-expected" data-srv="" data-db="inventory" data-sev="LOW" data-exp="yes" data-f="1"><td>inventory</td><td>app_inv</td><td class="wrap">inv</td><td>OWNER</td><td class="wrap">direct</td><td class="exp-yes">yes</td><td class="notes">listed in expected_writers; owns the schema: can create, alter and drop objects in it</td><td class="c-sev"><span class="sev low">LOW</span></td></tr><tr class="sev-low is-expected" data-srv="" data-db="inventory" data-sev="LOW" data-exp="yes" data-f="1"><td>inventory</td><td>app_inv</td><td class="wrap">inv.open_fn(), inv.private_fn()</td><td>OWNER</td><td class="wrap">ownership</td><td class="exp-yes">yes</td><td class="notes">listed in expected_writers; owns 2 functions: can alter and drop</td><td class="c-sev"><span class="sev low">LOW</span></td></tr><tr class="sev-low is-expected" data-srv="" data-db="inventory" data-sev="LOW" data-exp="yes" data-f="1"><td>inventory</td><td>app_inv</td><td class="wrap">inv.stock_id_seq</td><td>OWNER</td><td class="wrap">ownership</td><td class="exp-yes">yes</td><td class="notes">listed in expected_writers; owns 1 sequence: can alter and drop</td><td class="c-sev"><span class="sev low">LOW</span></td></tr><tr class="sev-low is-expected" data-srv="" data-db="inventory" data-sev="LOW" data-exp="yes" data-f="1"><td>inventory</td><td>app_inv</td><td class="wrap">inv.stock</td><td>OWNER</td><td class="wrap">ownership</td><td class="exp-yes">yes</td><td class="notes">listed in expected_writers; owns 1 table: can alter and drop</td><td class="c-sev"><span class="sev low">LOW</span></td></tr><tr class="sev-low is-expected" data-srv="" data-db="orders" data-sev="LOW" data-exp="yes" data-f="1"><td>orders</td><td>app_inv</td><td class="wrap">app</td><td>OWNER</td><td class="wrap">direct</td><td class="exp-yes">yes</td><td class="notes">listed in expected_writers; owns the schema: can create, alter and drop objects in it</td><td class="c-sev"><span class="sev low">LOW</span></td></tr><tr class="sev-high" data-srv="" data-db="orders" data-sev="HIGH" data-exp="no" data-f="1"><td>orders</td><td>dev_ramesh</td><td class="wrap">app</td><td>CREATE</td><td class="wrap">direct</td><td class="exp-no">no</td><td class="notes">not in expected_writers; personal login; can create objects in the schema</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr><tr class="sev-high" data-srv="" data-db="orders" data-sev="HIGH" data-exp="no" data-f="1"><td>orders</td><td>dev_ramesh</td><td class="wrap">bulk</td><td>OWNER</td><td class="wrap">direct</td><td class="exp-no">no</td><td class="notes">not in expected_writers; personal login; owns the schema: can create, alter and drop objects in it</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr><tr class="sev-low is-expected" data-srv="" data-db="orders" data-sev="LOW" data-exp="yes" data-f="1"><td>orders</td><td>app_inv</td><td class="wrap">app.price_lookup()</td><td>OWNER</td><td class="wrap">ownership</td><td class="exp-yes">yes</td><td class="notes">listed in expected_writers; owns 1 function: can alter and drop</td><td class="c-sev"><span class="sev low">LOW</span></td></tr><tr class="sev-low is-expected" data-srv="" data-db="orders" data-sev="LOW" data-exp="yes" data-f="1"><td>orders</td><td>app_inv</td><td class="wrap">app.customers, app.orders</td><td>OWNER</td><td class="wrap">ownership</td><td class="exp-yes">yes</td><td class="notes">listed in expected_writers; owns 2 tables: can alter and drop</td><td class="c-sev"><span class="sev low">LOW</span></td></tr><tr class="sev-high" data-srv="" data-db="payments" data-sev="HIGH" data-exp="no" data-f="1"><td>payments</td><td>contractor_anita</td><td class="wrap">public</td><td>CREATE</td><td class="wrap">direct</td><td class="exp-no">no</td><td class="notes">not in expected_writers; personal login; can create objects in the schema</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr><tr class="sev-low is-expected" data-srv="" data-db="payments" data-sev="LOW" data-exp="yes" data-f="1"><td>payments</td><td>etl_loader</td><td class="wrap">public.ledger, public.not_visible</td><td>OWNER</td><td class="wrap">ownership</td><td class="exp-yes">yes</td><td class="notes">listed in expected_writers; owns 2 tables: can alter and drop</td><td class="c-sev"><span class="sev low">LOW</span></td></tr></tbody></table></div></section>
+<section id="owners" class="sec"><h2>Objects owned by personal logins <span class="count">4 findings</span></h2><p class="desc">Schemas, tables, views, sequences and functions owned by a login that matches personal_logins, not by an application or service role.</p><div class="twrap"><table><thead><tr><th>Database</th><th>Object</th><th>Object type</th><th>Role</th><th>Expected</th><th>Notes</th><th>Severity</th></tr></thead><tbody><tr class="sev-high" data-srv="" data-db="orders" data-sev="HIGH" data-exp="no" data-f="1"><td>orders</td><td class="wrap">bulk</td><td>schema</td><td>dev_ramesh</td><td class="exp-no">no</td><td class="notes">personal login owns 1 schema</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr><tr class="sev-high" data-srv="" data-db="orders" data-sev="HIGH" data-exp="no" data-f="1"><td>orders</td><td class="wrap">app.scratch_orders, app.tmp_fix_2025</td><td>table</td><td>dev_ramesh</td><td class="exp-no">no</td><td class="notes">personal login owns 2 tables</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr><tr class="sev-high" data-srv="" data-db="orders" data-sev="HIGH" data-exp="no" data-f="1"><td>orders</td><td class="wrap">bulk.t1, bulk.t2, bulk.t3, bulk.t4, bulk.t5, +3 more</td><td>table</td><td>dev_ramesh</td><td class="exp-no">no</td><td class="notes">personal login owns 8 tables</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr><tr class="sev-high" data-srv="" data-db="payments" data-sev="HIGH" data-exp="no" data-f="1"><td>payments</td><td class="wrap">public.anita_backup</td><td>table</td><td>contractor_anita</td><td class="exp-no">no</td><td class="notes">personal login owns 1 table</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr></tbody></table></div></section>
+<section id="public" class="sec"><h2>Grants to PUBLIC <span class="count">6 findings</span></h2><p class="desc">Privileges granted to PUBLIC (every role): CREATE on schemas, access to tables, views and sequences, and EXECUTE on functions (PostgreSQL grants EXECUTE to PUBLIC by default). Extension objects and hidden schemas are left out.</p><div class="twrap"><table><thead><tr><th>Database</th><th>Object type</th><th>Object</th><th>Privilege</th><th>How granted</th><th>Notes</th><th>Severity</th></tr></thead><tbody><tr class="sev-medium" data-srv="" data-db="inventory" data-sev="MEDIUM" data-exp="no" data-f="1"><td>inventory</td><td>sequence</td><td class="wrap">all sequences in inv</td><td>USAGE</td><td class="wrap">PUBLIC</td><td class="notes">every role has USAGE on 1 sequence</td><td class="c-sev"><span class="sev med">MEDIUM</span></td></tr><tr class="sev-medium" data-srv="" data-db="inventory" data-sev="MEDIUM" data-exp="no" data-f="1"><td>inventory</td><td>schema</td><td class="wrap">inv</td><td>USAGE</td><td class="wrap">PUBLIC</td><td class="notes">every role can use schema inv</td><td class="c-sev"><span class="sev med">MEDIUM</span></td></tr><tr class="sev-medium" data-srv="" data-db="inventory" data-sev="MEDIUM" data-exp="no" data-f="1"><td>inventory</td><td>function</td><td class="wrap">inv.open_fn()</td><td>EXECUTE</td><td class="wrap">PUBLIC</td><td class="notes">explicit GRANT EXECUTE to PUBLIC; 1 function</td><td class="c-sev"><span class="sev med">MEDIUM</span></td></tr><tr class="sev-high" data-srv="" data-db="orders" data-sev="HIGH" data-exp="no" data-f="1"><td>orders</td><td>schema</td><td class="wrap">public</td><td>CREATE</td><td class="wrap">PUBLIC</td><td class="notes">every role can create objects in schema public</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr><tr class="sev-medium" data-srv="" data-db="orders" data-sev="MEDIUM" data-exp="no" data-f="1"><td>orders</td><td>function</td><td class="wrap">app.price_lookup()</td><td>EXECUTE</td><td class="wrap">PUBLIC (default)</td><td class="notes">PostgreSQL default: PUBLIC can execute new functions until it is revoked; 1 function</td><td class="c-sev"><span class="sev med">MEDIUM</span></td></tr><tr class="sev-medium" data-srv="" data-db="payments" data-sev="MEDIUM" data-exp="no" data-f="1"><td>payments</td><td>table</td><td class="wrap">public.ledger</td><td>SELECT</td><td class="wrap">PUBLIC</td><td class="notes">every role has SELECT on 1 table</td><td class="c-sev"><span class="sev med">MEDIUM</span></td></tr></tbody></table></div></section>
+<section id="defaults" class="sec"><h2>Default privileges <span class="count">4 findings</span></h2><p class="desc">ALTER DEFAULT PRIVILEGES (pg_default_acl): what objects created later are granted automatically.</p><div class="twrap"><table><thead><tr><th>Database</th><th>How granted</th><th>Schema</th><th>Object type</th><th>Privilege</th><th>Expected</th><th>Notes</th><th>Severity</th></tr></thead><tbody><tr class="sev-high" data-srv="" data-db="orders" data-sev="HIGH" data-exp="no" data-f="1"><td>orders</td><td class="wrap">default (grantor app_inv, grantee PUBLIC)</td><td>app</td><td>table</td><td>INSERT, UPDATE, DELETE</td><td class="exp-no">no</td><td class="notes">new tables in app created by app_inv are granted INSERT, UPDATE, DELETE to PUBLIC</td><td class="c-sev"><span class="sev high">HIGH</span></td></tr><tr class="sev-medium" data-srv="" data-db="orders" data-sev="MEDIUM" data-exp="no" data-f="1"><td>orders</td><td class="wrap">default (grantor app_inv, grantee dev_ramesh)</td><td>app</td><td>table</td><td>ALL</td><td class="exp-no">no</td><td class="notes">new tables in app created by app_inv are granted ALL to dev_ramesh</td><td class="c-sev"><span class="sev med">MEDIUM</span></td></tr><tr class="sev-low is-expected" data-srv="" data-db="orders" data-sev="LOW" data-exp="yes" data-f="1"><td>orders</td><td class="wrap">default (grantor app_inv, grantee readonly_bi)</td><td>app</td><td>table</td><td>SELECT</td><td class="exp-yes">yes</td><td class="notes">new tables in app created by app_inv are granted SELECT to readonly_bi</td><td class="c-sev"><span class="sev low">LOW</span></td></tr><tr class="sev-low is-expected" data-srv="" data-db="payments" data-sev="LOW" data-exp="yes" data-f="1"><td>payments</td><td class="wrap">default (grantor etl_loader, grantee readonly_bi)</td><td></td><td>table</td><td>SELECT</td><td class="exp-yes">yes</td><td class="notes">new tables created by etl_loader are granted SELECT to readonly_bi</td><td class="c-sev"><span class="sev low">LOW</span></td></tr></tbody></table></div></section>
+</main>
+<script>
+(function () {
+  var s = document.getElementById('f-sev'), d = document.getElementById('f-db');
+  function apply() {
+    var v = s.value, db = d ? d.value : '';
+    document.querySelectorAll('tbody tr[data-sev]').forEach(function (r) {
+      var ok = true;
+      if (v === 'UNEXP') ok = r.dataset.f === '1' && r.dataset.exp !== 'yes'; else if (v) ok = r.dataset.sev === v;
+      if (ok && db) ok = r.dataset.db === db || r.dataset.db === '(server)';
+      r.classList.toggle('hide', !ok);
+    });
+  }
+  s.addEventListener('change', apply);
+  if (d) d.addEventListener('change', apply);
+})();
+</script>
+</body>
+</html>

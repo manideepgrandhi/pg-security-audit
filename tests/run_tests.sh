@@ -341,6 +341,129 @@ rm -rf "$OUT/reports"
 run d2 --server "$SOCK" --user postgres --db postgres --conf "$T/test.conf" --sslmode disable -o "$T/other_out"
 [[ $(rc d2) == 0 && -n "$(ls "$T"/other_out/*.html 2>/dev/null)" ]] && grep -q "$T/other_out/pg_audit_" "$OUT/d2.err" && ok || bad "-o overrides output_dir and the folder is created"
 
+# ---------------------------------------------------------------------------- 9b. many servers (--servers-file)
+echo "== many servers (--servers-file)"
+PORT_B=$((PORT + 1)); DATA_B=$T/dataB; SOCK_B=$T/sockB; mkdir -p "$SOCK_B" "$T/alias"; ln -s "$SOCK" "$T/alias/sock"   # alias/sock: the same server as A under another name (same report label)
+"$PG_BINDIR/initdb" -D "$DATA_B" -U postgres --no-locale -E UTF8 --auth-local=trust --auth-host=scram-sha-256 >"$T/initB.log" 2>&1 || { cat "$T/initB.log"; exit 1; }
+cat >"$DATA_B/postgresql.auto.conf" <<CONF
+listen_addresses = ''
+unix_socket_directories = '$SOCK_B'
+port = $PORT_B
+ssl = off
+log_connections = on
+log_disconnections = on
+dynamic_library_path = '$T:\$libdir'
+shared_preload_libraries = 'pgaudit'
+pgaudit.log = 'ddl,role,write'
+CONF
+"$PG_BINDIR/pg_ctl" -D "$DATA_B" -l "$T/serverB.log" -w -t 60 start >/dev/null || { cat "$T/serverB.log"; exit 1; }
+PGHOST=$SOCK_B PGPORT=$PORT_B PGUSER=postgres psql -X -q -v ON_ERROR_STOP=1 -d postgres -f "$ROOT/tests/fixture_b.sql" || { echo "fixture B failed" >&2; exit 1; }
+trap '"$PG_BINDIR/pg_ctl" -D "$DATA_B" -m immediate stop >/dev/null 2>&1; cleanup' EXIT
+MS=(--user postgres --sslmode disable --conf "$T/test.conf")
+cat >"$T/servers.txt" <<EOF
+# servers for the combined report
+$SOCK --all-dbs                      # server A (the main fixture)
+
+   $SOCK_B --port $PORT_B --db billing # server B, one database
+$T/alias/sock --port $PORT --db postgres  # server A again under another name: same report label as A
+127.0.0.1 --port 1 --db orders       # nothing listens here
+EOF
+rm -rf "$OUT/reports"
+run m1 --servers-file "$T/servers.txt" "${MS[@]}"
+[[ $(rc m1) == 6 ]] && ok || bad "unreachable server: exit 6" "rc=$(rc m1) $(tail -5 "$OUT/m1.err")"
+MH=$(ls "$OUT"/reports/pg_audit_combined_*.html 2>/dev/null | head -n1); MC=$(ls "$OUT"/reports/pg_audit_combined_*.csv 2>/dev/null | head -n1)
+[[ -n "$MH" && -n "$MC" ]] && ok || bad "combined HTML and CSV written even though one server was unreachable"
+[[ "$(ls "$OUT"/reports/pg_audit_sock_*.html | wc -l)" == 2 && "$(ls "$OUT"/reports/pg_audit_sock_*.csv | wc -l)" == 2 && "$(ls "$OUT"/reports/pg_audit_sockB_*.html | wc -l)" == 1 ]] && ok || bad "one report pair per audited server, no overwriting (two servers with the same label in the same second)" "$(ls "$OUT/reports")"
+grep -q "$MH" "$OUT/m1.err" && grep -q "$MC" "$OUT/m1.err" && ok || bad "console prints the full path of the combined reports"
+for f in "$OUT"/reports/pg_audit_sock*; do grep -q "$f" "$OUT/m1.err" || bad "console prints the full path of $f"; done; ok
+grep -q 'SERVER NOT AUDITED: 127.0.0.1:1' "$OUT/m1.err" && ok || bad "console flags the unreachable server"
+grep -q 'servers: 4 (ok 3, partial 0, not audited 1); findings:' "$OUT/m1.err" && ok || bad "console summary line for all servers"
+grep -q "server $SOCK_B:$PORT_B: OK; 1 database(s)" "$OUT/m1.err" && ok || bad "console: summary per server"
+head -n1 "$MC" | grep -q '^"check","severity","server","database","role"' && [[ $(head -n1 "$MC" | tr ',' '\n' | wc -l) == 22 ]] && ok || bad "combined CSV has the same 22 columns"
+jqok "combined CSV: rows from both servers, in the server column" "$MC" "([.[].server] | unique | map(select(. != \"\")) | length) >= 3 and any(.[]; .server == \"$SOCK\" and .database == \"orders\") and any(.[]; .database == \"billing\")"
+jqok "combined CSV: per-database rows of server B are tied to server B" "$MC" "all(.[] | select(.database == \"billing\"); .server == \"$SOCK_B\")"
+jqok "combined CSV: unreachable server is a HIGH row with the reason" "$MC" 'any(.[]; .check == "Servers not reached" and .severity == "HIGH" and (.server | contains("127.0.0.1")) and .status == "UNREACHABLE" and (.notes | contains("Connection refused")))'
+jqok "combined CSV: Excel-safe like the single reports (role =HYPERLINK is text)" "$MC" 'any(.[]; .role == "'"'"'=HYPERLINK(\"http://x\",\"y\")")'
+! grep -qE '(^|,)"=[A-Z]' "$MC" && ok || bad "combined CSV: no cell starts with a bare ="
+A_ROWS=0; for f in "$OUT"/reports/pg_audit_sock*.csv; do A_ROWS=$(( A_ROWS + $(csvj "$f" | jq length) )); done
+[[ $(csvj "$MC" | jq length) == $((A_ROWS + 1)) ]] && ok || bad "combined rows = rows of the per-server reports + 1 unreachable row" "$A_ROWS vs $(csvj "$MC" | jq length)"
+grep -q 'Servers not audited: 127.0.0.1:1' "$MH" && grep -q 'class="warnbox"' "$MH" && ok || bad "combined HTML warns about the unreachable server"
+grep -q '>UNREACHABLE<' "$MH" && ok || bad "combined HTML summary table flags UNREACHABLE"
+grep -q '<h2>Servers</h2>' "$MH" && grep -q '<select id="f-srv"' "$MH" && grep -q '<select id="f-db"' "$MH" && ok || bad "combined HTML: summary per server and server and database filters"
+for f in "$OUT"/reports/pg_audit_sock*.html; do grep -q "href=\"$(basename "$f")\"" "$MH" || bad "combined HTML links to $(basename "$f")"; done; ok
+[[ "$(grep -c '<section id=' "$MH")" == 10 ]] && ok || bad "combined HTML: nine check sections plus the servers-not-reached section"
+! grep -q '<script>alert' "$MH" && grep -q '&lt;script&gt;alert(1)&lt;/script&gt;' "$MH" && ok || bad "combined HTML escapes server data"
+jqok "single reports are unchanged: server A's own CSV has no Servers not reached row" "$(ls "$OUT"/reports/pg_audit_sock_*.csv | head -n1)" 'all(.[]; .check != "Servers not reached")'
+
+echo "-- all servers up: exit 0, severity_unreachable is a setting"
+printf '%s\n%s\n' "$SOCK --all-dbs" "$SOCK_B --port $PORT_B" >"$T/servers_ok.txt"
+rm -rf "$OUT/reports"
+run m2 --servers-file "$T/servers_ok.txt" "${MS[@]}"
+[[ $(rc m2) == 0 ]] && ! grep -q 'WARNING' "$OUT/m2.err" && ok || bad "all servers reachable: exit 0, no warning" "rc=$(rc m2)"
+MC2=$(ls "$OUT"/reports/pg_audit_combined_*.csv | head -n1)
+jqok "a line without --db/--all-dbs uses servers_default_scope (all-dbs): server B audited in full" "$MC2" 'any(.[]; .database == "archive") and any(.[]; .database == "billing")'
+jqok "all up: no Servers not reached row" "$MC2" 'all(.[]; .check != "Servers not reached")'
+rm -rf "$OUT/reports"
+sed -E 's|^servers_default_scope = .*|servers_default_scope = billing|; s|^severity_unreachable = .*|severity_unreachable = MEDIUM|' "$T/test.conf" >"$T/multi.conf"
+run m3 --servers-file "$T/servers.txt" --user postgres --sslmode disable --conf "$T/multi.conf"
+MC3=$(ls "$OUT"/reports/pg_audit_combined_*.csv | head -n1)
+jqok "severity_unreachable = MEDIUM applies" "$MC3" 'any(.[]; .check == "Servers not reached" and .severity == "MEDIUM")'
+rm -rf "$OUT/reports"
+printf '%s\n%s\n' "$SOCK --all-dbs" "$SOCK_B --port $PORT_B" >"$T/servers_nodb.txt"
+run m3b --servers-file "$T/servers_nodb.txt" --user postgres --sslmode disable --conf "$T/multi.conf"
+MC3b=$(ls "$OUT"/reports/pg_audit_combined_*.csv | head -n1)
+jqok "servers_default_scope = billing: a bare line audits only that database" "$MC3b" 'any(.[]; .database == "billing") and all(.[]; .database != "archive")'
+rm -rf "$OUT/reports"
+run m3c --servers-file "$T/servers_nodb.txt" --db postgres --user postgres --sslmode disable --conf "$T/multi.conf"
+MC3c=$(ls "$OUT"/reports/pg_audit_combined_*.csv | head -n1)
+jqok "--db on the command line is the default for lines without one" "$MC3c" 'all(.[]; .database != "archive" and .database != "billing")'
+
+echo "-- servers_file in the settings file; --server is not mixed with it"
+rm -rf "$OUT/reports"
+sed -E "s|^servers_file =.*|servers_file = $T/servers_ok.txt|" "$T/test.conf" >"$T/multi2.conf"
+run m4 --user postgres --sslmode disable --conf "$T/multi2.conf"
+[[ $(rc m4) == 0 && -n "$(ls "$OUT"/reports/pg_audit_combined_*.html 2>/dev/null)" ]] && ok || bad "servers_file in the conf is enough" "rc=$(rc m4) $(tail -3 "$OUT/m4.err")"
+rm -rf "$OUT/reports"
+run m5 --server "$SOCK" --db orders --user postgres --sslmode disable --conf "$T/multi2.conf"
+[[ $(rc m5) == 0 && -z "$(ls "$OUT"/reports/pg_audit_combined_* 2>/dev/null)" && -n "$(ls "$OUT"/reports/pg_audit_sock_*.html 2>/dev/null)" ]] && ok || bad "--server ignores servers_file from the conf: a normal single run" "rc=$(rc m5)"
+run m6 --server "$SOCK" --servers-file "$T/servers_ok.txt" --db orders "${MS[@]}"
+[[ $(rc m6) == 1 ]] && grep -q 'not both' "$OUT/m6.err" && ok || bad "--server with --servers-file refused (exit 1)"
+run m6b "${MS[@]}"
+[[ $(rc m6b) == 1 ]] && grep -q -- '--servers-file' "$OUT/m6b.err" && ok || bad "nothing to audit: exit 1 mentions --servers-file"
+run m7 --check-conf --servers-file "$T/servers_ok.txt" --conf "$T/test.conf"
+grep -E "^  servers_file +$T/servers_ok.txt +CLI" "$OUT/m7.out" >/dev/null && ok || bad "--check-conf shows servers_file from the command line"
+
+echo "-- a database that cannot be opened on one server: exit 5, reports written"
+psql -X -q -h "$SOCK" -p "$PORT" -U postgres -d postgres -c "REVOKE CONNECT ON DATABASE inventory FROM PUBLIC"
+printf '127.0.0.1 --port %s --all-dbs\n' "$PORT" >"$T/servers_tcp.txt"
+rm -rf "$OUT/reports"
+PGPASSFILE=$T/pgpass run m8 --servers-file "$T/servers_tcp.txt" --user secaudit_ro --conf "$T/test.conf"
+psql -X -q -h "$SOCK" -p "$PORT" -U postgres -d postgres -c "GRANT CONNECT ON DATABASE inventory TO PUBLIC"
+[[ $(rc m8) == 5 ]] && ok || bad "partial server: exit 5" "rc=$(rc m8) $(tail -4 "$OUT/m8.err")"
+grep -q 'Databases not audited: 127.0.0.1: inventory' "$(ls "$OUT"/reports/pg_audit_combined_*.html | head -n1)" && ok || bad "combined HTML lists the database that was not audited"
+grep -q 'Partial: 1 database(s) not audited' "$(ls "$OUT"/reports/pg_audit_combined_*.html | head -n1)" && ok || bad "combined HTML summary says Partial"
+rm -rf "$OUT/reports"
+
+echo "-- bad servers files stop the run before anything is audited (exit 2)"
+sf_bad() {   # sf_bad NAME 'file content' 'message part'
+    printf '%b' "$2" >"$T/sf_$1.txt"; rm -rf "$OUT/reports"
+    run "sf_$1" --servers-file "$T/sf_$1.txt" "${MS[@]}"
+    [[ $(rc "sf_$1") == 2 ]] && grep -q -- "$3" "$OUT/sf_$1.err" && [[ -z "$(ls "$OUT/reports" 2>/dev/null)" ]] && ok || bad "servers file: $1" "rc=$(rc "sf_$1") $(cat "$OUT/sf_$1.err")"
+}
+sf_bad unknown 'host1 --frobnicate\n' "line 1: unexpected '--frobnicate'"
+sf_bad nodbname 'host1 --db\n' "line 1: --db needs a database name"
+sf_bad badport 'ok.example.com\nhost2 --port 99999\n' "line 2: --port needs a number"
+sf_bad both 'host1 --db x --all-dbs\n' "not both"
+sf_bad dup 'host1\nhost1 --all-dbs\n' "line 2: host1 (port [0-9]*) is listed twice"
+sf_bad badhost 'ho;st\n' "is not a host name"
+sf_bad dash '--evil\n' "is not a host name"
+sf_bad empty '# only a comment\n\n' "lists no servers"
+run sf_missing --servers-file "$T/nonexistent.txt" "${MS[@]}"
+[[ $(rc sf_missing) == 2 ]] && grep -q 'servers file not found' "$OUT/sf_missing.err" && ok || bad "missing servers file: exit 2"
+bad_conf badscope 's/^servers_default_scope = .*/servers_default_scope = two words/' "servers_default_scope"
+bad_conf badsevun 's/^severity_unreachable = HIGH/severity_unreachable = SEVERE/' "severity_unreachable"
+rm -rf "$OUT/reports"
+
 # ---------------------------------------------------------------------------- 10. settings the live server can change: pgaudit, logging, SSL
 echo "== pgaudit loaded, logging on, SSL off (server restarts)"
 settings_case() {   # settings_case NAME  (server variables set by the caller): run and leave the CSV in $SC
