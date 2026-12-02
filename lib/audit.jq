@@ -1,4 +1,6 @@
 # lib/audit.jq - evaluates the facts from lib/server_checks.sql and renders one output mode.
+# Many servers (--servers-file): modes multi_html, multi_csv, multi_log; the input is the combined JSON that pg_audit.sh builds
+# from every server's rows (see "many servers" below) and cfg, meta and dbs are not used.
 #   jq -r --arg mode MODE --argjson cfg CFG --argjson meta META --rawfile css lib/report.css --slurpfile dbs DBFACTS -f lib/audit.jq FACTS
 # FACTS = lib/server_checks.sql output (one object); DBFACTS = lib/db_checks.sql output, one object per database audited.
 # Modes: rows (JSON array of rows), csv, log (console summary lines), html.
@@ -244,7 +246,7 @@ def sections: [
 def colname: {role: "Role", can_login: "Can login", rolsuper: "rolsuper", member_of: "Member of", expected: "Expected", notes: "Notes",
   severity: "Severity", database: "Database", privilege: "Privilege", auth: "Auth", valid_until: "Valid until", setting: "Setting",
   current_value: "Current value", expected_value: "Expected value", status: "Status", schema: "Schema", object: "Object",
-  how_granted: "How granted", object_type: "Object type"}[.];
+  how_granted: "How granted", object_type: "Object type", server: "Server"}[.];
 def esc: (if . == null then "" else tostring end) | @html;
 def badge($r):
   if $r.is_finding then "<span class=\"sev \($r.severity | ascii_downcase | if . == "medium" then "med" else . end)\">\($r.severity | esc)</span>"
@@ -253,12 +255,12 @@ def badge($r):
   else "" end;
 def cell($c; $r):
   if $c == "severity" then "<td class=\"c-sev\">\(badge($r))</td>"
-  elif $c == "status" then "<td class=\"\(if $r.status == "OK" then "ok" elif $r.status == "FAIL" then "bad" else "" end)\">\($r.status | esc)</td>"
+  elif $c == "status" then "<td class=\"\(if $r.status == "OK" then "ok" elif ($r.status | IN("FAIL", "UNREACHABLE", "NOT AUDITED")) then "bad" else "" end)\">\($r.status | esc)</td>"
   elif $c == "expected" then "<td class=\"\(if $r.expected == "yes" then "exp-yes" else "exp-no" end)\">\($r.expected | esc)</td>"
   elif $c == "object" or $c == "how_granted" then "<td class=\"wrap\">\($r[$c] | esc)</td>"
   elif $c == "notes" then "<td class=\"notes\">\($r.notes | esc)</td>"
   else "<td>\($r[$c] | esc)</td>" end;
-def rowattrs($r): " data-db=\"\($r.database | esc)\" data-sev=\"\($r.severity)\" data-exp=\"\($r.expected)\" data-f=\"\(if $r.is_finding then 1 else 0 end)\"";
+def rowattrs($r): " data-srv=\"\(($r.server // "") | esc)\" data-db=\"\($r.database | esc)\" data-sev=\"\($r.severity)\" data-exp=\"\($r.expected)\" data-f=\"\(if $r.is_finding then 1 else 0 end)\"";
 def rowclass($r):
   [ (if $r.is_finding then "sev-" + ($r.severity | ascii_downcase) elif $r.status == "N/A" then "sev-na" else "sev-ok" end),
     (if $r.is_finding and $r.expected == "yes" then "is-expected" else "" end) ] | joined(" ");
@@ -313,7 +315,101 @@ def log($rs):
       | "database \($db): write \(dbcnt($rs; $db; c_write)), ddl \(dbcnt($rs; $db; c_ddl)), personal owners \(dbcnt($rs; $db; c_owner)), public grants \(dbcnt($rs; $db; c_public)), default privs \(dbcnt($rs; $db; c_def))" ),
     "findings: \($n) (HIGH \(count($rs; "HIGH")), MEDIUM \(count($rs; "MEDIUM")), LOW \(count($rs; "LOW"))); HIGH includes \($eh) expected, \(count($rs; "HIGH") - $eh) unexpected";
 
+
+# ---------------------------------------------------------------------------- many servers (--servers-file)
+# Input: {generated_utc, generated_local, severity_unreachable, hidden_roles, servers: [bundle]}; a bundle is
+# {meta: {server, port, label, version, scope, databases, not_audited, report_html, report_csv, generated_utc},
+#  status: ok | partial | unreachable | failed, error, rows: [the rows of that server, as in mode rows]}.
+def c_reach: "Servers not reached";
+def srv_down: .status | IN("unreachable", "failed");
+def srv_status_txt: if .status == "ok" then "OK"
+  elif .status == "partial" then "Partial: \(.meta.not_audited | length) database(s) not audited"
+  elif .status == "unreachable" then "UNREACHABLE" else "NOT AUDITED" end;
+def mrows:
+  . as $in | $in.servers[] | . as $s
+  | ( $s.rows[] | . + {server: $s.meta.server, collected_at: $s.meta.generated_utc} ),
+    ( if $s | srv_down then
+        blank + {check: c_reach, severity: $in.severity_unreachable, server: $s.meta.server, status: ($s | srv_status_txt),
+                 expected: "no", notes: $s.error, collected_at: $in.generated_utc}
+      else empty end );
+def msections: sections as $secs
+  | [ $secs[] | . + {cols: (["server"] + .cols)} ]
+  + [ {id: "reach", title: c_reach, desc: "Servers that could not be reached or audited. The other servers were still audited.",
+       cols: ["server", "status", "notes", "severity", "database"]} ];
+def sev_counts($rs): {h: count($rs; "HIGH"), m: count($rs; "MEDIUM"), l: count($rs; "LOW"),
+  uh: ([ findings($rs)[] | select(.severity == "HIGH" and .expected != "yes") ] | length)};
+
+def multi_log:
+  . as $in | [ mrows ] as $rs
+  | ( $in.servers[] | . as $s | ([ $s.rows[] ]) as $sr | sev_counts($sr) as $c
+      | "server \($s.meta.server):\($s.meta.port): \($s | srv_status_txt)"
+        + (if $s | srv_down then " (\($s.error))" else "; \($s.meta.databases | length) database(s); findings \(findings($sr) | length) (HIGH \($c.h), MEDIUM \($c.m), LOW \($c.l))" end) ),
+    ( ($in.servers | length) as $n | ([ $in.servers[] | select(.status == "ok") ] | length) as $ok
+      | ([ $in.servers[] | select(.status == "partial") ] | length) as $pa | ([ $in.servers[] | select(srv_down) ] | length) as $bad
+      | "servers: \($n) (ok \($ok), partial \($pa), not audited \($bad)); findings: \(findings($rs) | length) (HIGH \(count($rs; "HIGH")), MEDIUM \(count($rs; "MEDIUM")), LOW \(count($rs; "LOW")))" );
+
+def multi_csv: [ mrows ] as $rs
+  | (csv_cols | @csv), ($rs[] | [ . as $r | csv_cols[] | $r[.] ] | csvrow);
+
+def fname: split("/") | last;
+def multi_html:
+  . as $in | [ mrows ] as $rs
+  | ($in.servers | length) as $ns | ([ $in.servers[] | select(srv_down) ] | length) as $bad
+  | ([ $in.servers[] | .meta.databases[] ] | unique) as $dbs_all
+  | sev_counts($rs) as $c | (findings($rs) | length) as $n
+  | [ card(if $bad > 0 then "c-bad" else "c-tot" end; $ns; "Servers"; (if $bad > 0 then "\($bad) not audited" else "all audited" end); ""),
+      card("c-tot"; $n; "Findings"; "\($c.h - $c.uh) HIGH tagged expected"; ""),
+      card("c-bad"; $c.h; "HIGH"; "\($c.uh) unexpected, \($c.h - $c.uh) expected"; ""),
+      card("c-warn"; $c.m; "MEDIUM"; ""; ""),
+      card("c-info"; $c.l; "LOW"; ""; "") ] | join("") as $cards
+  | [ msections[] | . as $s | [ $rs[] | select(.check == $s.title) ] as $sr | (findings($sr) | length) as $sn
+      | ([ findings($sr)[] | .severity ] | group_by(.) | map("\(length) \(.[0])") | join(", ")) as $sub
+      | select($s.id != "reach" or $bad > 0)
+      | card((if ([findings($sr)[] | select(.severity == "HIGH")] | length) > 0 then "c-bad" elif $sn > 0 then "c-warn" else "c-ok" end) + " chk";
+             $sn; $s.title; (if $s.id == "settings" then "\($sn) finding(s) of \($sr | length) checked" elif $sub == "" then "none" else $sub end); $s.id) ] | join("") as $checkcards
+  | ( "<h2>Servers</h2>\n  <div class=\"twrap\"><table><thead><tr>"
+      + ([ "Server", "Status", "PostgreSQL", "Databases", "HIGH", "MEDIUM", "LOW", "Unexpected HIGH", "Report" ] | map("<th>\(.)</th>") | join(""))
+      + "</tr></thead><tbody>"
+      + ([ $in.servers[] | . as $s | [ $s.rows[] ] as $sr | sev_counts($sr) as $k
+           | "<tr class=\"\(if $s | srv_down then "sev-high" elif $s.status == "partial" then "sev-medium" else "sev-ok" end)\" data-srv=\"\($s.meta.server | esc)\" data-db=\"(server)\" data-sev=\"\(if $s | srv_down then "HIGH" else "" end)\" data-exp=\"no\" data-f=\"0\">"
+           + "<td>\("\($s.meta.server):\($s.meta.port)" | esc)</td><td class=\"\(if $s.status == "ok" then "ok" else "bad" end)\">\($s | srv_status_txt | esc)</td>"
+           + "<td>\($s.meta.version | esc)</td><td class=\"wrap\">\(if $s | srv_down then $s.error else ($s.meta.databases | join(", ")) end | esc)</td>"
+           + "<td>\($k.h)</td><td>\($k.m)</td><td>\($k.l)</td><td>\($k.uh)</td>"
+           + "<td>\(if $s.meta.report_html != "" then "<a href=\"\($s.meta.report_html | fname | esc)\">\($s.meta.report_html | fname | esc)</a>" else "" end)</td></tr>" ] | join(""))
+      + "</tbody></table></div>" ) as $summary
+  | [ msections[] | . as $s | [ $rs[] | select(.check == $s.title) ] as $sr | (findings($sr) | length) as $sn
+      | select($s.id != "reach" or $bad > 0)
+      | "<section id=\"\($s.id)\" class=\"sec\"><h2>\($s.title | esc) <span class=\"count\">\($sn) finding\(if $sn == 1 then "" else "s" end)</span></h2>"
+        + "<p class=\"desc\">\($s.desc | esc)</p><div class=\"twrap\"><table><thead><tr>"
+        + ([ $s.cols[] | "<th>\(colname)</th>" ] | join(""))
+        + "</tr></thead><tbody>"
+        + (if ($sr | length) == 0 then "<tr><td colspan=\"\($s.cols | length)\">No rows.</td></tr>"
+           else ([ $sr[] | . as $r | "<tr class=\"\(rowclass($r))\"\(rowattrs($r))>\([ $s.cols[] | cell(.; $r) ] | join(""))</tr>" ] | join("")) end)
+        + "</tbody></table></div></section>" ] | join("\n") as $secs
+  | ([ $in.servers[] | select(srv_down) | "\(.meta.server):\(.meta.port) (\(.error))" ]) as $down
+  | ([ $in.servers[] | select(.status == "partial") | . as $s | $s.meta.not_audited[] | "\($s.meta.server): \(.)" ]) as $part
+  | "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+    + "<title>PostgreSQL security audit - \($ns) servers - \($in.generated_utc | esc)</title>\n<style>\n\($css)</style>\n</head>\n<body>\n"
+    + "<header>\n  <h1>PostgreSQL security and permissions audit: \($ns) server\(if $ns == 1 then "" else "s" end)</h1>\n  <p>Generated \($in.generated_utc | esc)\(if $in.generated_local != "" then " &middot; " + ($in.generated_local | esc) else "" end)"
+    + " &middot; combined report &middot; read-only &middot; hidden roles: \($in.hidden_roles | join(", ") | esc)</p>\n</header>\n<main>\n"
+    + "  <div class=\"cards\">\($cards)</div>\n"
+    + (if ($down | length) > 0 then "  <p class=\"warnbox\">Servers not audited: \($down | map(esc) | join("; "))</p>\n" else "" end)
+    + (if ($part | length) > 0 then "  <p class=\"warnbox\">Databases not audited: \($part | map(esc) | join("; "))</p>\n" else "" end)
+    + "  \($summary)\n"
+    + "  <p class=\"hint\">One combined report: every row has a Server column. Expected access (the expected_* lists in pg_audit.conf) is still listed and tagged Expected = yes. Each server also has its own report, linked above (same folder).</p>\n"
+    + "  <div class=\"toolbar\"><label for=\"f-sev\">Show</label><select id=\"f-sev\" aria-label=\"Filter findings\">"
+    + "<option value=\"\">All rows</option><option value=\"HIGH\">HIGH only</option><option value=\"MEDIUM\">MEDIUM only</option><option value=\"LOW\">LOW only</option><option value=\"UNEXP\">Unexpected only</option></select>"
+    + "<label for=\"f-srv\">Server</label><select id=\"f-srv\" aria-label=\"Filter by server\"><option value=\"\">All servers</option>\([ $in.servers[] | "<option value=\"\(.meta.server | esc)\">\(.meta.server | esc)</option>" ] | join(""))</select>"
+    + (if ($dbs_all | length) > 1 then "<label for=\"f-db\">Database</label><select id=\"f-db\" aria-label=\"Filter by database\"><option value=\"\">All databases</option>\([ $dbs_all[] | "<option value=\"\(esc)\">\(esc)</option>" ] | join(""))</select>" else "" end)
+    + "</div>\n"
+    + "  <h2>Findings by check</h2>\n  <div class=\"cards\">\($checkcards)</div>\n\($secs)\n</main>\n"
+    + "<script>\n(function () {\n  var s = document.getElementById('f-sev'), v = document.getElementById('f-srv'), d = document.getElementById('f-db');\n  function apply() {\n    var sv = s.value, srv = v.value, db = d ? d.value : '';\n    document.querySelectorAll('tbody tr[data-sev]').forEach(function (r) {\n      var ok = true;\n      if (sv === 'UNEXP') ok = r.dataset.f === '1' && r.dataset.exp !== 'yes'; else if (sv) ok = r.dataset.sev === sv;\n      if (ok && srv) ok = r.dataset.srv === srv;\n      if (ok && db) ok = r.dataset.db === db || r.dataset.db === '(server)';\n      r.classList.toggle('hide', !ok);\n    });\n  }\n  s.addEventListener('change', apply);\n  v.addEventListener('change', apply);\n  if (d) d.addEventListener('change', apply);\n})();\n</script>\n</body>\n</html>";
+
 # ---------------------------------------------------------------------------- main
+if $mode == "multi_log" then multi_log
+elif $mode == "multi_csv" then multi_csv
+elif $mode == "multi_html" then multi_html
+else
 . as $facts | rows as $rs
 | if $mode == "rows" then $rs
   elif $mode == "csv" then
@@ -322,3 +418,4 @@ def log($rs):
   elif $mode == "log" then log($rs)
   elif $mode == "html" then ($facts | html($rs))
   else error("unknown mode \($mode)") end
+end

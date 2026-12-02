@@ -97,6 +97,50 @@ Read it as: in database `orders`, the personal login `dev_ramesh` can INSERT, UP
 
 How rights reach a role is in `how_granted`: `direct`, `ownership`, `inherited (payments_rw)` (the role is a member of that group), `inherited (pg_write_all_data)`, `PUBLIC`, `PUBLIC (default)` (only the PostgreSQL default for functions) or `default (grantor app_inv, grantee PUBLIC)` for `ALTER DEFAULT PRIVILEGES`.
 
+## 5b. Several servers in one run
+
+`servers.txt` (comments and blank lines are allowed; the last line is a server nothing listens on):
+```text
+# production clusters audited together
+orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com --all-dbs      # orders cluster: every database
+billing-prd.cluster-xxxx.us-east-1.rds.amazonaws.com               # billing cluster: servers_default_scope
+reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com --db orders   # reports cluster
+```
+```bash
+./pg_audit.sh --servers-file servers.txt; echo "exit $?"
+```
+```text
+2026-12-02 12:24:57 [INFO] servers file /home/dba/pg-security-audit/servers.txt: 3 server(s)
+2026-12-02 12:24:57 [INFO] ---- server 1 of 3: orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432 (--all-dbs)
+2026-12-02 12:24:57 [INFO] ---- server 2 of 3: billing-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432 (--all-dbs)
+2026-12-02 12:24:58 [INFO] ---- server 3 of 3: reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432 (--db orders)
+2026-12-02 12:24:58 [INFO] SERVER NOT AUDITED: reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432: cannot audit reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com (database orders) as secaudit_ro: psql: error: connection to server at "reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com" (10.0.3.17), port 5432 failed: Connection timed out
+2026-12-02 12:24:58 [INFO] server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432: OK; 4 database(s); findings 75 (HIGH 28, MEDIUM 33, LOW 14)
+2026-12-02 12:24:58 [INFO] server billing-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432: OK; 3 database(s); findings 16 (HIGH 7, MEDIUM 5, LOW 4)
+2026-12-02 12:24:58 [INFO] server reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432: UNREACHABLE (cannot audit reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com (database orders) as secaudit_ro: psql: error: connection to server at "reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com" (10.0.3.17), port 5432 failed: Connection timed out)
+2026-12-02 12:24:58 [INFO] servers: 3 (ok 2, partial 0, not audited 1); findings: 92 (HIGH 36, MEDIUM 38, LOW 18)
+Combined report (2 files):
+  /home/dba/pg-security-audit/reports/pg_audit_combined_20261202_065458.html
+  /home/dba/pg-security-audit/reports/pg_audit_combined_20261202_065458.csv
+Per-server reports (4 files):
+  /home/dba/pg-security-audit/reports/pg_audit_orders-prd_20261202_065457.html
+  /home/dba/pg-security-audit/reports/pg_audit_orders-prd_20261202_065457.csv
+  /home/dba/pg-security-audit/reports/pg_audit_billing-prd_20261202_065458.html
+  /home/dba/pg-security-audit/reports/pg_audit_billing-prd_20261202_065458.csv
+2026-12-02 12:24:58 [INFO] WARNING: 1 of 3 server(s) could not be audited (flagged in the combined report)
+exit 6
+```
+(The full console also shows each server's own steps, indented under its `---- server N of M` line.) The last server could not be reached: the other two were audited, the combined report flags it, and the exit code is `6`.
+
+- [samples/pg_audit_combined_20261202_065458.html](samples/pg_audit_combined_20261202_065458.html) (screenshot: [samples/pg_audit_combined_20261202_065458.png](samples/pg_audit_combined_20261202_065458.png))
+- [samples/pg_audit_combined_20261202_065458.csv](samples/pg_audit_combined_20261202_065458.csv): same 22 columns; the `server` column says which server each row is from. The unreachable server is one row:
+```text
+"Servers not reached","HIGH","reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com","(server)","","","","","","","","","","UNREACHABLE","","","","","","no","cannot audit reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com (database orders) as secaudit_ro: psql: error: connection to server at ""reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com"", port 1 failed: Connection refused","=""2026-12-02 06:54:58 UTC"""
+```
+- The per-server reports are written as usual and linked from the summary: [orders-prd](samples/pg_audit_orders-prd_20261202_065457.html), [billing-prd](samples/pg_audit_billing-prd_20261202_065458.html).
+
+To use the file from the settings file instead of the command line, set `servers_file = ./servers.txt` in `pg_audit.conf`; then `./pg_audit.sh` needs no other argument. A line without `--db` / `--all-dbs` uses `servers_default_scope`; `--db NAME` or `--all-dbs` on the command line replaces that default for the run.
+
 ## 6. Which databases were audited
 
 If the login cannot connect to one database, the others are still audited, the reports are written, and the exit code is `5`:
@@ -108,7 +152,7 @@ $ ./pg_audit.sh --server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com --a
 2026-12-02 12:03:11 [INFO] WARNING: 1 database(s) could not be audited (listed in the report)
 5
 ```
-The HTML report shows a warning box with the same message, so a missing database is never mistaken for a clean one.
+The HTML report shows a warning box with the same message, so a missing database is never mistaken for a clean one. In a `--servers-file` run the same happens per server (exit `5`, or `6` if a whole server was missing).
 
 ## 7. Quieter report
 
@@ -136,4 +180,4 @@ pg_audit.sh: auth = iam needs sslmode = require, verify-ca or verify-full (found
 $ ./pg_audit.sh --server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com --db orders
 pg_audit.sh: cannot audit orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com (database orders) as secaudit_ro: psql: error: connection to server at "orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com" (10.0.1.25), port 5432 failed: FATAL:  password authentication failed for user "secaudit_ro"
 ```
-No report files are written when the run stops with an error (exit codes: 1 usage, 2 settings, 3 connection or query, 4 output; 5 means the reports were written but a database was not audited).
+No report files are written when the run stops with an error (exit codes: 1 usage, 2 settings, 3 connection or query, 4 output; 5 means the reports were written but a database was not audited; 6 means the reports were written but a server was not audited).

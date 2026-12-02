@@ -3,19 +3,22 @@
 #
 #   ./pg_audit.sh --server HOST --db NAME        audit one database (server-level checks run once)
 #   ./pg_audit.sh --server HOST --all-dbs        audit every database on the server (skips rdsadmin, template0, template1)
+#   ./pg_audit.sh --servers-file FILE            audit every server listed in FILE (one combined report + one report per server)
 #
 # SERVER-LEVEL checks (once): superusers and rds_superuser members, CREATEROLE / CREATEDB roles, login roles with no
 # password expiry, and key settings (ssl, connection logging, pgaudit).
 # PER-DATABASE checks (each database): write privileges, DDL (CREATE on schemas, ownership), objects owned by personal
 # logins, grants to PUBLIC, and default privileges.
 # Output: one HTML report and one Excel-safe CSV, with the full path of each file printed at the end.
+# With --servers-file: one combined HTML + CSV (server column, summary per server) plus the usual report of each server.
 #
 # Read-only: the session is a READ ONLY transaction and only catalog views are read. Nothing is installed on the server.
 # Every setting lives in pg_audit.conf (next to this script, or --conf FILE). There are no built-in values.
 # Needs: bash 4.4+, psql, jq 1.6+; the AWS CLI only with auth = iam.
 #
 # Exit codes: 0 ok, 1 usage error, 2 settings file problem, 3 cannot connect or query, 4 cannot write output,
-#             5 reports written, but some databases could not be audited (--all-dbs).
+#             5 reports written, but some databases could not be audited (--all-dbs),
+#             6 reports written, but some servers could not be audited (--servers-file).
 set -uo pipefail
 
 SCRIPT_VERSION="0.1.0"
@@ -34,11 +37,16 @@ pg_audit.sh $SCRIPT_VERSION - read-only security and permissions audit for Postg
 Usage:
   pg_audit.sh --server HOST --db NAME [options]
   pg_audit.sh --server HOST --all-dbs [options]
+  pg_audit.sh --servers-file FILE [options]
 
-What to audit (one of --db / --all-dbs is required):
+What to audit (--server needs --db or --all-dbs):
   -s, --server HOST        Server host name (cluster endpoint), or a socket folder starting with /
   -d, --db NAME            Audit this one database
   -a, --all-dbs            Audit every database on the server except skip_databases
+  -f, --servers-file FILE  Audit every server in FILE: one host per line, optionally followed by --db NAME or --all-dbs
+                           and --port N; # starts a comment. --db / --all-dbs here set the default for lines without one
+                           (default: servers_default_scope in the settings file). Replaces --server; the path can also be
+                           set as servers_file in the settings file.
 
 Settings (each overrides the value in pg_audit.conf for this run):
   -c, --conf FILE          Settings file                       [default: pg_audit.conf next to the script]
@@ -51,6 +59,7 @@ Settings (each overrides the value in pg_audit.conf for this run):
   -o, --output-dir DIR     Folder for the HTML and CSV reports
 
 Other:
+      --bundle-out FILE    (internal) also write this server's rows as JSON; used by --servers-file
       --check-conf         Validate the settings and show the values in effect, then stop (no connection)
   -V, --version            Show the version
   -h, --help               Show this help
@@ -62,6 +71,7 @@ USAGE
 # ---------------------------------------------------------------------------- settings
 # Every key must be in the conf file. ALLOWED lists them in the order they are shown by --check-conf.
 ALLOWED=(port user maintenance_db sslmode connect_timeout statement_timeout auth aws_profile aws_region skip_databases
+    servers_file servers_default_scope severity_unreachable
     hidden_schemas hidden_roles personal_logins expected_superusers expected_createrole expected_writers expected_readers expected_no_expiry
     severity_superuser severity_createrole severity_no_expiry severity_no_expiry_iam severity_ssl severity_logging severity_pgaudit
     severity_write severity_ddl severity_personal_owner severity_public_schema_create severity_public_write severity_public_object
@@ -69,7 +79,7 @@ ALLOWED=(port user maintenance_db sslmode connect_timeout statement_timeout auth
     expected_ssl expected_rds_force_ssl expected_log_connections expected_log_disconnections pgaudit_library expected_pgaudit_log
     max_objects_listed public_execute output_dir display_tz)
 # These may be empty; every other key needs a value.
-MAY_BE_EMPTY=(aws_profile aws_region expected_no_expiry display_tz personal_logins hidden_schemas expected_writers expected_readers)
+MAY_BE_EMPTY=(servers_file aws_profile aws_region expected_no_expiry display_tz personal_logins hidden_schemas expected_writers expected_readers)
 declare -A CONF=()
 declare -A CLI_SET=()
 
@@ -123,6 +133,7 @@ validate_conf() {
     need_one_of auth pgpass iam
     need_int max_objects_listed 1 100
     need_one_of public_execute yes no
+    [[ "${CONF[servers_default_scope]}" =~ ^[^[:space:]-][^[:space:]]*$ ]] || die 2 "setting servers_default_scope = '${CONF[servers_default_scope]}': must be all-dbs or one database name"
     for k in "${ALLOWED[@]}"; do
         [[ "$k" == severity_* ]] || continue
         need_one_of "$k" HIGH MEDIUM LOW
@@ -155,13 +166,15 @@ severity_json() {
 }
 
 # ---------------------------------------------------------------------------- arguments
-SERVER=""; DB=""; ALL_DBS=0; CONF_FILE=""; CHECK_CONF=0
+SERVER=""; DB=""; ALL_DBS=0; CONF_FILE=""; CHECK_CONF=0; BUNDLE_OUT=""
 parse_args() {
     while (( $# )); do
         case $1 in
             -s|--server)       [[ $# -ge 2 ]] || die 1 "$1 needs a value"; SERVER=$2; shift 2 ;;
             -d|--db)           [[ $# -ge 2 ]] || die 1 "$1 needs a value"; DB=$2; shift 2 ;;
             -a|--all-dbs)      ALL_DBS=1; shift ;;
+            -f|--servers-file) [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CLI_SET[servers_file]=$2; shift 2 ;;
+            --bundle-out)      [[ $# -ge 2 ]] || die 1 "$1 needs a value"; BUNDLE_OUT=$2; shift 2 ;;
             -c|--conf)         [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CONF_FILE=$2; shift 2 ;;
             --port)            [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CLI_SET[port]=$2; shift 2 ;;
             -u|--user)         [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CLI_SET[user]=$2; shift 2 ;;
@@ -177,10 +190,21 @@ parse_args() {
             *)                 die 1 "unknown option: $1 (see --help)" ;;
         esac
     done
-    if (( ! CHECK_CONF )); then
-        [[ -n "$SERVER" ]] || die 1 "--server is required (see --help)"
-        (( ALL_DBS )) && [[ -n "$DB" ]] && die 1 "use --db NAME or --all-dbs, not both"
+    (( ALL_DBS )) && [[ -n "$DB" ]] && die 1 "use --db NAME or --all-dbs, not both"
+    return 0
+}
+
+# check_mode: after the settings are loaded, decide between one server (--server) and many (--servers-file).
+MODE=single
+check_mode() {
+    (( CHECK_CONF )) && return 0
+    if [[ -n "$SERVER" ]]; then
+        [[ -z "${CLI_SET[servers_file]:-}" ]] || die 1 "use --server or --servers-file, not both"
         (( ALL_DBS )) || [[ -n "$DB" ]] || die 1 "give --db NAME or --all-dbs (see --help)"
+    elif [[ -n "${CONF[servers_file]}" ]]; then
+        MODE=multi
+    else
+        die 1 "--server is required (or --servers-file; see --help)"
     fi
 }
 
@@ -260,15 +284,9 @@ run_db_sql() {
     jq -c . "$TMP/db_one.json" >>"$TMP/dbfacts.ndjson"
 }
 
-# ---------------------------------------------------------------------------- main
-main() {
-    parse_args "$@"
-    [[ -n "$CONF_FILE" ]] || CONF_FILE="$SCRIPT_DIR/pg_audit.conf"
-    load_conf "$CONF_FILE"
-    apply_cli
-    validate_conf
-    if (( CHECK_CONF )); then show_conf; echo; echo "OK: configuration is valid (no connection made)"; exit 0; fi
-
+# ---------------------------------------------------------------------------- one server
+# audit_single: one server (--server), reports written, exit 0 / 3 / 4 / 5.
+audit_single() {
     command -v psql >/dev/null 2>&1 || die 1 "psql not found on the PATH"
     command -v jq >/dev/null 2>&1 || die 1 "jq not found on the PATH"
     [[ -r "$LIBDIR/server_checks.sql" && -r "$LIBDIR/db_checks.sql" && -r "$LIBDIR/audit.jq" && -r "$LIBDIR/report.css" ]] || die 1 "missing files in $LIBDIR (keep lib/ next to the script)"
@@ -374,16 +392,146 @@ main() {
     local outdir=${CONF[output_dir]}
     mkdir -p -- "$outdir" || die 4 "cannot create the output folder $outdir"
     outdir=$(cd -- "$outdir" && pwd -P) || die 4 "cannot open the output folder ${CONF[output_dir]}"
-    local base="$outdir/pg_audit_${label}_${stamp}"
+    local base="$outdir/pg_audit_${label}_${stamp}" n=1
+    while [[ -e "$base.html" || -e "$base.csv" ]]; do n=$((n + 1)); base="$outdir/pg_audit_${label}_${stamp}_$n"; done   # never overwrite an earlier report
     local -a written=()
     cp -- "$TMP/report.html" "$base.html" || die 4 "cannot write $base.html"; written+=("$base.html")
     cp -- "$TMP/report.csv" "$base.csv" || die 4 "cannot write $base.csv"; written+=("$base.csv")
     printf 'Output (%d files):\n' "${#written[@]}" >&2
     printf '  %s\n' "${written[@]}" >&2
+    if [[ -n "$BUNDLE_OUT" ]]; then   # for --servers-file: this server's rows and facts, read back by the combined report
+        render rows >"$TMP/rows.json" || die 3 "could not evaluate the audit results"
+        jq -n --argjson meta "$meta_json" --arg ver "$version" --arg html "$base.html" --arg csv "$base.csv" --slurpfile rows "$TMP/rows.json" \
+            '{meta: ($meta + {version: $ver, report_html: $html, report_csv: $csv}), status: "ok", error: "", rows: $rows[0]}' >"$BUNDLE_OUT" \
+            || die 4 "cannot write $BUNDLE_OUT"
+    fi
     if (( $(jq 'length' <<<"$not_audited_json") > 0 )); then
         log_info "WARNING: $(jq 'length' <<<"$not_audited_json") database(s) could not be audited (listed in the report)"
         exit 5
     fi
+}
+
+# ---------------------------------------------------------------------------- many servers (--servers-file)
+# read_servers_file FILE: fills SF_HOST[], SF_PORT[] (empty = the port setting) and SF_SCOPE[] ("--all-dbs" or "--db NAME").
+# One server per line:  HOST [--db NAME | --all-dbs] [--port N]   (# starts a comment; blank lines are ignored)
+SF_HOST=(); SF_PORT=(); SF_SCOPE=()
+read_servers_file() {
+    local f=$1 line n=0 default_scope
+    [[ -r "$f" ]] || die 2 "servers file not found or not readable: $f"
+    if (( ALL_DBS )); then default_scope="--all-dbs"
+    elif [[ -n "$DB" ]]; then default_scope="--db $DB"
+    elif [[ "${CONF[servers_default_scope]}" == all-dbs ]]; then default_scope="--all-dbs"
+    else default_scope="--db ${CONF[servers_default_scope]}"; fi
+    local -A seen=()
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        n=$((n + 1))
+        line=${line%$'\r'}; line=${line%%#*}
+        local -a tok=(); read -r -a tok <<<"$line"          # read -a: * and ? stay literal
+        (( ${#tok[@]} )) || continue
+        local host=${tok[0]} port="" scope="" i=1
+        [[ "$host" =~ ^[][A-Za-z0-9_./:-]+$ && "$host" != -* ]] || die 2 "$f line $n: '$host' is not a host name (one host per line, then optional --db NAME / --all-dbs / --port N)"
+        while (( i < ${#tok[@]} )); do
+            case ${tok[i]} in
+                --all-dbs) [[ -z "$scope" ]] || die 2 "$f line $n: give --db NAME or --all-dbs, not both"; scope="--all-dbs"; i=$((i + 1)) ;;
+                --db)      [[ -z "$scope" ]] || die 2 "$f line $n: give --db NAME or --all-dbs, not both"
+                           (( i + 1 < ${#tok[@]} )) && [[ "${tok[i+1]}" != -* ]] || die 2 "$f line $n: --db needs a database name"
+                           scope="--db ${tok[i+1]}"; i=$((i + 2)) ;;
+                --port)    (( i + 1 < ${#tok[@]} )) && [[ "${tok[i+1]}" =~ ^[0-9]+$ ]] && (( tok[i+1] >= 1 && tok[i+1] <= 65535 )) || die 2 "$f line $n: --port needs a number from 1 to 65535"
+                           port=${tok[i+1]}; i=$((i + 2)) ;;
+                *)         die 2 "$f line $n: unexpected '${tok[i]}' (allowed: --db NAME, --all-dbs, --port N)" ;;
+            esac
+        done
+        [[ -n "${seen[$host:${port:-${CONF[port]}}]:-}" ]] && die 2 "$f line $n: $host (port ${port:-${CONF[port]}}) is listed twice; use one line with --all-dbs"
+        seen[$host:${port:-${CONF[port]}}]=1
+        SF_HOST+=("$host"); SF_PORT+=("$port"); SF_SCOPE+=("${scope:-$default_scope}")
+    done <"$f"
+    (( ${#SF_HOST[@]} )) || die 2 "$f lists no servers"
+}
+
+audit_multi() {
+    local f=${CONF[servers_file]}
+    read_servers_file "$f"
+    [[ -r "$LIBDIR/audit.jq" && -r "$LIBDIR/report.css" ]] || die 1 "missing files in $LIBDIR (keep lib/ next to the script)"
+    TMP=$(mktemp -d "${TMPDIR:-/tmp}/pg_audit.XXXXXX") || die 4 "cannot create a temporary folder"
+    local outdir=${CONF[output_dir]}
+    mkdir -p -- "$outdir" || die 4 "cannot create the output folder $outdir"
+    outdir=$(cd -- "$outdir" && pwd -P) || die 4 "cannot open the output folder ${CONF[output_dir]}"
+
+    local total=${#SF_HOST[@]} i rc msg host port scope
+    log_info "servers file $f: $total server(s)"
+    local -a pass=()   # command-line settings the user gave are handed on to every server run
+    local k flag
+    for k in "${!CLI_SET[@]}"; do
+        case $k in
+            port) flag=--port ;; user) flag=--user ;; sslmode) flag=--sslmode ;; auth) flag=--auth ;; aws_profile) flag=--aws-profile ;;
+            aws_region) flag=--aws-region ;; *) continue ;;
+        esac
+        [[ "$k" == port ]] || pass+=("$flag" "${CLI_SET[$k]}")
+    done
+    : >"$TMP/bundles.ndjson"
+    local n_ok=0 n_partial=0 n_bad=0
+    for (( i = 0; i < total; i++ )); do
+        host=${SF_HOST[i]}; port=${SF_PORT[i]:-${CLI_SET[port]:-${CONF[port]}}}; scope=${SF_SCOPE[i]}
+        log_info "---- server $((i + 1)) of $total: $host:$port ($scope)"
+        local -a scope_args; read -r -a scope_args <<<"$scope"
+        "$SCRIPT_DIR/pg_audit.sh" --server "$host" "${scope_args[@]}" --port "$port" --conf "$CONF_FILE" "${pass[@]}" \
+            --output-dir "$outdir" --bundle-out "$TMP/bundle_$i.json" </dev/null 2>"$TMP/child_$i.err" >"$TMP/child_$i.out"
+        rc=$?
+        sed 's/^/    /' "$TMP/child_$i.err" | grep -v '^    pg_audit.sh: ' >&2 || true
+        if (( rc == 0 || rc == 5 )) && [[ -s "$TMP/bundle_$i.json" ]]; then
+            (( rc == 5 )) && { n_partial=$((n_partial + 1)); jq -c '.status = "partial"' "$TMP/bundle_$i.json" >>"$TMP/bundles.ndjson"; } \
+                          || { n_ok=$((n_ok + 1)); jq -c . "$TMP/bundle_$i.json" >>"$TMP/bundles.ndjson"; }
+        else
+            msg=$(grep -h '^pg_audit.sh: ' "$TMP/child_$i.err" | tail -n1); msg=${msg#pg_audit.sh: }
+            [[ -n "$msg" ]] || msg="the audit stopped with exit code $rc"
+            n_bad=$((n_bad + 1))
+            log_info "SERVER NOT AUDITED: $host:$port: $msg"
+            jq -nc --arg server "$host" --arg port "$port" --arg status "$([[ $rc == 3 ]] && echo unreachable || echo failed)" --arg err "$msg" \
+                '{meta: {server: $server, port: $port, label: ($server | split(".")[0]), version: "", scope: "", databases: [], not_audited: [], report_html: "", report_csv: "", generated_utc: ""},
+                  status: $status, error: $err, rows: []}' >>"$TMP/bundles.ndjson"
+        fi
+    done
+
+    local now utc_txt local_txt stamp
+    now=$(date +%s)
+    utc_txt=$(date -u -d "@$now" '+%Y-%m-%d %H:%M:%S UTC'); stamp=$(date -u -d "@$now" '+%Y%m%d_%H%M%S')
+    local_txt=""; [[ -n "${CONF[display_tz]}" ]] && local_txt=$(TZ="${CONF[display_tz]}" date -d "@$now" '+%Y-%m-%d %H:%M:%S %Z')
+    jq -s --arg utc "$utc_txt" --arg loc "$local_txt" --arg sev "${CONF[severity_unreachable]}" --argjson hidden "$(list_json "${CONF[hidden_roles]}")" \
+        '{generated_utc: $utc, generated_local: $loc, severity_unreachable: $sev, hidden_roles: $hidden, servers: .}' "$TMP/bundles.ndjson" >"$TMP/multi.json" \
+        || die 3 "could not combine the server results"
+    mrender() { jq -r --arg mode "$1" --argjson cfg '{}' --argjson meta '{}' --slurpfile dbs /dev/null --rawfile css "$LIBDIR/report.css" -f "$LIBDIR/audit.jq" "$TMP/multi.json"; }
+    mrender multi_log >"$TMP/multi_log.txt" || die 3 "could not evaluate the combined results"
+    mrender multi_html >"$TMP/multi.html" || die 3 "could not build the combined HTML report"
+    mrender multi_csv >"$TMP/multi.csv" || die 3 "could not build the combined CSV report"
+    local line; while IFS= read -r line; do log_info "$line"; done <"$TMP/multi_log.txt"
+
+    local base="$outdir/pg_audit_combined_${stamp}" c=1
+    while [[ -e "$base.html" || -e "$base.csv" ]]; do c=$((c + 1)); base="$outdir/pg_audit_combined_${stamp}_$c"; done
+    cp -- "$TMP/multi.html" "$base.html" || die 4 "cannot write $base.html"
+    cp -- "$TMP/multi.csv" "$base.csv" || die 4 "cannot write $base.csv"
+    printf 'Combined report (2 files):\n  %s\n  %s\n' "$base.html" "$base.csv" >&2
+    local -a each=(); mapfile -t each < <(jq -r '.servers[] | select(.meta.report_html != "") | .meta.report_html, .meta.report_csv' "$TMP/multi.json")
+    if (( ${#each[@]} )); then printf 'Per-server reports (%d files):\n' "${#each[@]}" >&2; printf '  %s\n' "${each[@]}" >&2; fi
+    if (( n_bad > 0 )); then
+        log_info "WARNING: $n_bad of $total server(s) could not be audited (flagged in the combined report)"
+        exit 6
+    fi
+    if (( n_partial > 0 )); then
+        log_info "WARNING: $n_partial server(s) had databases that could not be audited (listed in the reports)"
+        exit 5
+    fi
+}
+
+# ---------------------------------------------------------------------------- main
+main() {
+    parse_args "$@"
+    [[ -n "$CONF_FILE" ]] || CONF_FILE="$SCRIPT_DIR/pg_audit.conf"
+    load_conf "$CONF_FILE"
+    apply_cli
+    validate_conf
+    if (( CHECK_CONF )); then show_conf; echo; echo "OK: configuration is valid (no connection made)"; exit 0; fi
+    check_mode
+    if [[ "$MODE" == multi ]]; then audit_multi; else audit_single; fi
 }
 
 main "$@"

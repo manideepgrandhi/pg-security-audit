@@ -1,0 +1,53 @@
+2026-12-02 12:24:57 [INFO] servers file /home/dba/pg-security-audit/servers.txt: 3 server(s)
+2026-12-02 12:24:57 [INFO] ---- server 1 of 3: orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432 (--all-dbs)
+    2026-12-02 12:24:57 [INFO] server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432
+    2026-12-02 12:24:57 [INFO] auth: .pgpass / PGPASSWORD (user secaudit_ro)
+    2026-12-02 12:24:57 [INFO] connected: PostgreSQL 15.20 (Debian 15.20-1.pgdg13+1) (read-only session)
+    2026-12-02 12:24:57 [INFO] mode: --all-dbs
+    2026-12-02 12:24:57 [INFO] databases: 4 (inventory, orders, payments, postgres); skipped: rdsadmin, template0, template1
+    2026-12-02 12:24:57 [INFO] hidden roles: rdsadmin, rdsrepladmin, rds_*, pg_*
+    2026-12-02 12:24:57 [INFO] personal logins: dev_*, contractor_*
+    2026-12-02 12:24:57 [INFO] expected writers: app_*, etl_loader
+    2026-12-02 12:24:57 [INFO] server checks: superusers 7, createrole/createdb 5, no password expiry 20, settings 4 finding(s)
+    2026-12-02 12:24:57 [INFO] database inventory: write 3, ddl 4, personal owners 0, public grants 3, default privs 0
+    2026-12-02 12:24:57 [INFO] database orders: write 5, ddl 5, personal owners 3, public grants 2, default privs 3
+    2026-12-02 12:24:57 [INFO] database payments: write 5, ddl 2, personal owners 1, public grants 1, default privs 1
+    2026-12-02 12:24:57 [INFO] database postgres: write 1, ddl 0, personal owners 0, public grants 0, default privs 0
+    2026-12-02 12:24:57 [INFO] findings: 75 (HIGH 28, MEDIUM 33, LOW 14); HIGH includes 3 expected, 25 unexpected
+    Output (2 files):
+      /home/dba/pg-security-audit/reports/pg_audit_orders-prd_20261202_065457.html
+      /home/dba/pg-security-audit/reports/pg_audit_orders-prd_20261202_065457.csv
+2026-12-02 12:24:57 [INFO] ---- server 2 of 3: billing-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432 (--all-dbs)
+    2026-12-02 12:24:57 [INFO] server billing-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432
+    2026-12-02 12:24:57 [INFO] auth: .pgpass / PGPASSWORD (user secaudit_ro)
+    2026-12-02 12:24:58 [INFO] connected: PostgreSQL 15.20 (Debian 15.20-1.pgdg13+1) (read-only session)
+    2026-12-02 12:24:58 [INFO] mode: --all-dbs
+    2026-12-02 12:24:58 [INFO] databases: 3 (archive, billing, postgres); skipped: rdsadmin, template0, template1
+    2026-12-02 12:24:58 [INFO] hidden roles: rdsadmin, rdsrepladmin, rds_*, pg_*
+    2026-12-02 12:24:58 [INFO] personal logins: dev_*, contractor_*
+    2026-12-02 12:24:58 [INFO] expected writers: app_*, etl_loader
+    2026-12-02 12:24:58 [INFO] server checks: superusers 2, createrole/createdb 2, no password expiry 3, settings 1 finding(s)
+    2026-12-02 12:24:58 [INFO] database archive: write 0, ddl 0, personal owners 0, public grants 1, default privs 0
+    2026-12-02 12:24:58 [INFO] database billing: write 3, ddl 2, personal owners 1, public grants 1, default privs 0
+    2026-12-02 12:24:58 [INFO] database postgres: write 0, ddl 0, personal owners 0, public grants 0, default privs 0
+    2026-12-02 12:24:58 [INFO] findings: 16 (HIGH 7, MEDIUM 5, LOW 4); HIGH includes 2 expected, 5 unexpected
+    Output (2 files):
+      /home/dba/pg-security-audit/reports/pg_audit_billing-prd_20261202_065458.html
+      /home/dba/pg-security-audit/reports/pg_audit_billing-prd_20261202_065458.csv
+2026-12-02 12:24:58 [INFO] ---- server 3 of 3: reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432 (--db orders)
+    2026-12-02 12:24:58 [INFO] server reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432
+    2026-12-02 12:24:58 [INFO] auth: .pgpass / PGPASSWORD (user secaudit_ro)
+2026-12-02 12:24:58 [INFO] SERVER NOT AUDITED: reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432: cannot audit reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com (database orders) as secaudit_ro: psql: error: connection to server at "reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com" (10.0.3.17), port 5432 failed: Connection timed out
+2026-12-02 12:24:58 [INFO] server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432: OK; 4 database(s); findings 75 (HIGH 28, MEDIUM 33, LOW 14)
+2026-12-02 12:24:58 [INFO] server billing-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432: OK; 3 database(s); findings 16 (HIGH 7, MEDIUM 5, LOW 4)
+2026-12-02 12:24:58 [INFO] server reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432: UNREACHABLE (cannot audit reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com (database orders) as secaudit_ro: psql: error: connection to server at "reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com" (10.0.3.17), port 5432 failed: Connection timed out)
+2026-12-02 12:24:58 [INFO] servers: 3 (ok 2, partial 0, not audited 1); findings: 92 (HIGH 36, MEDIUM 38, LOW 18)
+Combined report (2 files):
+  /home/dba/pg-security-audit/reports/pg_audit_combined_20261202_065458.html
+  /home/dba/pg-security-audit/reports/pg_audit_combined_20261202_065458.csv
+Per-server reports (4 files):
+  /home/dba/pg-security-audit/reports/pg_audit_orders-prd_20261202_065457.html
+  /home/dba/pg-security-audit/reports/pg_audit_orders-prd_20261202_065457.csv
+  /home/dba/pg-security-audit/reports/pg_audit_billing-prd_20261202_065458.html
+  /home/dba/pg-security-audit/reports/pg_audit_billing-prd_20261202_065458.csv
+2026-12-02 12:24:58 [INFO] WARNING: 1 of 3 server(s) could not be audited (flagged in the combined report)

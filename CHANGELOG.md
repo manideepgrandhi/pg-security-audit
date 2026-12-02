@@ -21,4 +21,8 @@ Plain-English features for each release.
 - HTML: new Database filter, wrapped object names, and a warning when a database could not be audited. `--all-dbs` exits with `5` in that case; the reports are still written.
 - New settings in `pg_audit.conf`: `hidden_schemas`, `expected_writers`, `expected_readers`, eleven per-database `severity_*` keys, `max_objects_listed`, `public_execute`.
 - Tests now cover every per-database check on PostgreSQL 14, 15, 16 and 17.
+- `--servers-file FILE`: audit many servers in one run. One host per line, optionally `--db NAME` / `--all-dbs` and `--port N`; `#` comments allowed. The path can also be set as `servers_file` in `pg_audit.conf`.
+- One combined HTML + CSV for all servers (server column, summary per server, Server filter), plus the usual report of each server.
+- A server that cannot be reached is flagged in the combined report and the console, the other servers continue, and the run exits with the new code `6`.
+- New settings: `servers_file`, `servers_default_scope`, `severity_unreachable`. Existing report files are never overwritten (a `_2` is added).
 - GitHub Actions workflow: `shellcheck` plus the test suite on PostgreSQL 14, 15, 16 and 17 for every pull request and every push to `main`.

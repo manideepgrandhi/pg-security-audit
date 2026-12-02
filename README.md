@@ -2,7 +2,7 @@
 
 `pg_audit.sh` is a **read-only** security and permissions audit for PostgreSQL and Aurora PostgreSQL. You give it a server and a database (or `--all-dbs`) and it writes one HTML report and one Excel-safe CSV, and prints the full path of both.
 
-**Status:** server-level checks and per-database checks are both in this version.
+**Status:** server-level checks, per-database checks and multi-server runs (`--servers-file`) are in this version.
 
 ![HTML report: summary cards, findings by check, one table per check](samples/pg_audit_orders-prd_20261202_061847.png)
 
@@ -85,12 +85,13 @@ pg_audit.sh --server HOST --all-dbs [options]
 | `-s, --server HOST` | Server host name (cluster endpoint), or a socket folder starting with `/` |
 | `-d, --db NAME` | Audit this one database. Refused if it is in `skip_databases` |
 | `-a, --all-dbs` | Audit every database that accepts connections, except `skip_databases` (`rdsadmin`, `template0`, `template1`) |
+| `-f, --servers-file FILE` | Audit every server in the file (see [Many servers](#many-servers)). Replaces `--server`. Also settable as `servers_file` in `pg_audit.conf` |
 | `-c, --conf FILE` | Settings file (default: `pg_audit.conf` next to the script) |
 | `--port`, `-u/--user`, `--sslmode`, `--auth`, `--aws-profile`, `--aws-region`, `-o/--output-dir` | Replace one setting for this run |
 | `--check-conf` | Check the settings and show the values in effect, then stop (no connection) |
 | `-V`, `-h` | Version, help |
 
-Exit codes: `0` ok, `1` usage error, `2` settings problem, `3` cannot connect or query, `4` cannot write the reports, `5` (with `--all-dbs`) reports written, but at least one database could not be audited (for example the login has no CONNECT right). Those databases are named on the console and in a warning at the top of the HTML report.
+Exit codes: `0` ok, `1` usage error, `2` settings problem, `3` cannot connect or query, `4` cannot write the reports, `6` (with `--servers-file`) the reports are written but at least one server could not be audited, `5` (with `--all-dbs`, or a server in a `--servers-file` run) reports written, but at least one database could not be audited (for example the login has no CONNECT right). Those databases are named on the console and in a warning at the top of the HTML report.
 
 The server-level checks run once, even with `--all-dbs`; the per-database checks run in every database, and the console prints one summary line per database.
 
@@ -103,9 +104,27 @@ The server-level checks run once, even with `--all-dbs`; the per-database checks
 
 Every query runs in a `READ ONLY` transaction on a session with `default_transaction_read_only = on` and a `statement_timeout`. Only catalog views and the privilege functions (`has_*_privilege`, `pg_has_role`, `aclexplode`) are read. Table contents are never read. The test suite checks the server log of a real PostgreSQL server for any write statement.
 
+### Many servers
+
+`--servers-file FILE` audits several servers in one run. One server per line; `#` starts a comment, blank lines are ignored:
+
+```text
+# production clusters
+orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com --all-dbs     # every database
+billing-prd.cluster-xxxx.us-east-1.rds.amazonaws.com              # no scope: servers_default_scope
+reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com --db reports --port 5433
+```
+
+- After the host, a line may have `--db NAME` or `--all-dbs` (not both) and `--port N`. A line without a scope gets `servers_default_scope` from `pg_audit.conf` (`all-dbs` or one database name), or `--db` / `--all-dbs` from the command line. A line's `--port` wins over `--port` and `port`.
+- The path can be set once as `servers_file` in `pg_audit.conf`. A run with `--server` ignores it; `--server` together with `--servers-file` is refused.
+- Every server is audited exactly like a single run, in order, with the same settings and login (`.pgpass` / `PGPASSWORD` entries for each host, or `auth = iam`). Each server gets its usual report pair.
+- On top of that, one **combined** report pair is written: `pg_audit_combined_<YYYYmmdd_HHMMSS>.html` and `.csv`. The CSV has the usual 22 columns, with the `server` column filled on every row. The HTML starts with a summary per server (status, PostgreSQL version, databases, HIGH / MEDIUM / LOW, unexpected HIGH, link to that server's own report), has a *Server* filter next to the severity and database filters, and puts a *Server* column in every table.
+- A server that cannot be reached or audited does not stop the run. It is flagged in the console (`SERVER NOT AUDITED`), in a warning at the top of the combined HTML, in its summary row (`UNREACHABLE`) and as a row `Servers not reached` in the CSV, at `severity_unreachable` (HIGH). The run exits with **6**. If every server worked but some had databases that could not be opened, the exit code is **5**.
+- Two lines with the same host and port are refused. Report files are never overwritten: if two servers would get the same file name in the same second, the second one gets `_2`.
+
 ## Settings
 
-All settings are in [`pg_audit.conf`](pg_audit.conf), each with a short comment: connection (`port`, `user`, `sslmode`, timeouts), login method, `skip_databases`, `hidden_schemas`, hidden roles, personal-login patterns, the `expected_*` role lists (including `expected_writers` and `expected_readers`), severity per kind of finding, the expected server settings, `max_objects_listed`, `public_execute` (`no` leaves function EXECUTE out of the PUBLIC check), `output_dir` and `display_tz`. The script has no built-in values: a missing or unknown setting stops the run with a clear message. Command-line options replace a value for one run.
+All settings are in [`pg_audit.conf`](pg_audit.conf), each with a short comment: connection (`port`, `user`, `sslmode`, timeouts), login method, `skip_databases`, `servers_file` and `servers_default_scope` (many servers), `hidden_schemas`, hidden roles, personal-login patterns, the `expected_*` role lists (including `expected_writers` and `expected_readers`), severity per kind of finding (including `severity_unreachable`), the expected server settings, `max_objects_listed`, `public_execute` (`no` leaves function EXECUTE out of the PUBLIC check), `output_dir` and `display_tz`. The script has no built-in values: a missing or unknown setting stops the run with a clear message. Command-line options replace a value for one run.
 
 ## Output
 
@@ -124,7 +143,7 @@ The console prints each step and, at the end, the full path of every file writte
 PG_BINDIR=/usr/lib/postgresql/17/bin tests/run_tests.sh
 ```
 
-It needs a PostgreSQL server install (`initdb`, `pg_ctl`, `postgres`), `psql`, `jq`, `python3`, `openssl` and `gcc`. Tested on PostgreSQL 14, 15, 16 and 17.
+It starts two throw-away servers for the `--servers-file` tests (`tests/fixture_b.sql` is the second one). It needs a PostgreSQL server install (`initdb`, `pg_ctl`, `postgres`), `psql`, `jq`, `python3`, `openssl` and `gcc`. Tested on PostgreSQL 14, 15, 16 and 17.
 
 ### CI
 
