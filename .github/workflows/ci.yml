@@ -1,0 +1,47 @@
+name: CI
+
+# shellcheck, then the full test suite (tests/run_tests.sh) against real PostgreSQL 14, 15, 16 and 17.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    name: shellcheck
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck (warnings and errors)
+        run: shellcheck -S warning pg_audit.sh tests/run_tests.sh
+
+  tests:
+    name: tests (PostgreSQL ${{ matrix.pg }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [14, 15, 16, 17]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PostgreSQL ${{ matrix.pg }} (PGDG packages)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -qq "postgresql-${{ matrix.pg }}" "postgresql-client-${{ matrix.pg }}" jq openssl gcc
+          # the tests start their own throw-away server; stop the one the package starts
+          sudo systemctl stop postgresql || true
+          echo "/usr/lib/postgresql/${{ matrix.pg }}/bin" >> "$GITHUB_PATH"
+      - name: Show versions
+        run: |
+          psql --version
+          jq --version
+          "/usr/lib/postgresql/${{ matrix.pg }}/bin/postgres" --version
+      - name: Run tests
+        env:
+          PG_BINDIR: /usr/lib/postgresql/${{ matrix.pg }}/bin
+        run: tests/run_tests.sh

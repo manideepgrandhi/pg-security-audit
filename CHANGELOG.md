@@ -21,3 +21,4 @@ Plain-English features for each release.
 - HTML: new Database filter, wrapped object names, and a warning when a database could not be audited. `--all-dbs` exits with `5` in that case; the reports are still written.
 - New settings in `pg_audit.conf`: `hidden_schemas`, `expected_writers`, `expected_readers`, eleven per-database `severity_*` keys, `max_objects_listed`, `public_execute`.
 - Tests now cover every per-database check on PostgreSQL 14, 15, 16 and 17.
+- GitHub Actions workflow: `shellcheck` plus the test suite on PostgreSQL 14, 15, 16 and 17 for every pull request and every push to `main`.
