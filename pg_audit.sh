@@ -10,6 +10,7 @@
 # PER-DATABASE checks (each database): write privileges, DDL (CREATE on schemas, ownership), objects owned by personal
 # logins, grants to PUBLIC, and default privileges.
 # Output: one HTML report and one Excel-safe CSV, with the full path of each file printed at the end.
+# With --email (or email = yes): the report is e-mailed (HTML body, CSV attached) through the local sendmail / mail / mailx.
 # With --servers-file: one combined HTML + CSV (server column, summary per server) plus the usual report of each server.
 #
 # Read-only: the session is a READ ONLY transaction and only catalog views are read. Nothing is installed on the server.
@@ -18,7 +19,8 @@
 #
 # Exit codes: 0 ok, 1 usage error, 2 settings file problem, 3 cannot connect or query, 4 cannot write output,
 #             5 reports written, but some databases could not be audited (--all-dbs),
-#             6 reports written, but some servers could not be audited (--servers-file).
+#             6 reports written, but some servers could not be audited (--servers-file),
+#             7 reports written, but the e-mail could not be sent.
 set -uo pipefail
 
 SCRIPT_VERSION="0.1.0"
@@ -58,6 +60,15 @@ Settings (each overrides the value in pg_audit.conf for this run):
       --aws-region NAME    Region for the IAM token
   -o, --output-dir DIR     Folder for the HTML and CSV reports
 
+E-mail (settings: see the E-mail section of pg_audit.conf):
+      --email              E-mail the report for this run (email = yes)
+      --no-email           Do not e-mail, whatever the settings say
+      --alert-email ADDR   Send to ADDR instead of alert_emails (repeatable); implies --email
+      --alert-on WHEN      always, or high-only (send only when there are HIGH findings)
+      --alert-from ADDR    From address
+      --attach-html YES|NO Attach the full HTML report as well as the CSV
+      --attach-csv YES|NO  Attach the CSV
+
 Other:
       --bundle-out FILE    (internal) also write this server's rows as JSON; used by --servers-file
       --check-conf         Validate the settings and show the values in effect, then stop (no connection)
@@ -72,6 +83,8 @@ USAGE
 # Every key must be in the conf file. ALLOWED lists them in the order they are shown by --check-conf.
 ALLOWED=(port user maintenance_db sslmode connect_timeout statement_timeout auth aws_profile aws_region skip_databases
     servers_file servers_default_scope severity_unreachable
+    email alert_emails alert_from alert_on alert_ignore_expected attach_html attach_csv attach_prefix mail_command mail_timeout
+    email_subject_prefix email_text_findings
     hidden_schemas hidden_roles personal_logins expected_superusers expected_createrole expected_writers expected_readers expected_no_expiry
     severity_superuser severity_createrole severity_no_expiry severity_no_expiry_iam severity_ssl severity_logging severity_pgaudit
     severity_write severity_ddl severity_personal_owner severity_public_schema_create severity_public_write severity_public_object
@@ -79,7 +92,7 @@ ALLOWED=(port user maintenance_db sslmode connect_timeout statement_timeout auth
     expected_ssl expected_rds_force_ssl expected_log_connections expected_log_disconnections pgaudit_library expected_pgaudit_log
     max_objects_listed public_execute output_dir display_tz)
 # These may be empty; every other key needs a value.
-MAY_BE_EMPTY=(servers_file aws_profile aws_region expected_no_expiry display_tz personal_logins hidden_schemas expected_writers expected_readers)
+MAY_BE_EMPTY=(servers_file alert_emails alert_from mail_command aws_profile aws_region expected_no_expiry display_tz personal_logins hidden_schemas expected_writers expected_readers)
 declare -A CONF=()
 declare -A CLI_SET=()
 
@@ -133,6 +146,18 @@ validate_conf() {
     need_one_of auth pgpass iam
     need_int max_objects_listed 1 100
     need_one_of public_execute yes no
+    need_one_of email yes no; need_one_of alert_on always high-only; need_one_of alert_ignore_expected yes no
+    need_one_of attach_html yes no; need_one_of attach_csv yes no
+    need_int mail_timeout 1 3600; need_int email_text_findings 0 500
+    [[ "${CONF[attach_prefix]}" =~ ^[A-Za-z0-9._-]+$ ]] || die 2 "setting attach_prefix = '${CONF[attach_prefix]}': use letters, digits, dot, underscore and hyphen"
+    [[ "${CONF[email_subject_prefix]}" =~ ^[\ -~]+$ ]] || die 2 "setting email_subject_prefix: plain ASCII text only"
+    [[ -z "${CONF[alert_from]}" ]] || valid_address "${CONF[alert_from]}" || die 2 "setting alert_from = '${CONF[alert_from]}': not an e-mail address"
+    local a
+    while IFS= read -r a; do valid_address "$a" || die 2 "setting alert_emails: '$a' is not an e-mail address"; done < <(list_words "${CONF[alert_emails]}")
+    if [[ "${CONF[email]}" == yes ]]; then
+        [[ -n "${CONF[alert_emails]}" ]] || die 2 "e-mail is on but alert_emails is empty: set alert_emails in the settings file or use --alert-email ADDR"
+        MAILER=$(find_mailer) || die 2 "e-mail is on but no mail command was found (sendmail, mail or mailx; or set mail_command)"
+    fi
     [[ "${CONF[servers_default_scope]}" =~ ^[^[:space:]-][^[:space:]]*$ ]] || die 2 "setting servers_default_scope = '${CONF[servers_default_scope]}': must be all-dbs or one database name"
     for k in "${ALLOWED[@]}"; do
         [[ "$k" == severity_* ]] || continue
@@ -166,7 +191,7 @@ severity_json() {
 }
 
 # ---------------------------------------------------------------------------- arguments
-SERVER=""; DB=""; ALL_DBS=0; CONF_FILE=""; CHECK_CONF=0; BUNDLE_OUT=""
+SERVER=""; DB=""; ALL_DBS=0; CONF_FILE=""; CHECK_CONF=0; BUNDLE_OUT=""; NO_EMAIL=0; ALERT_CLI=(); MAILER=""
 parse_args() {
     while (( $# )); do
         case $1 in
@@ -175,6 +200,13 @@ parse_args() {
             -a|--all-dbs)      ALL_DBS=1; shift ;;
             -f|--servers-file) [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CLI_SET[servers_file]=$2; shift 2 ;;
             --bundle-out)      [[ $# -ge 2 ]] || die 1 "$1 needs a value"; BUNDLE_OUT=$2; shift 2 ;;
+            --email)           CLI_SET[email]=yes; shift ;;
+            --no-email)        NO_EMAIL=1; shift ;;
+            --alert-email)     [[ $# -ge 2 ]] || die 1 "$1 needs a value"; ALERT_CLI+=("$2"); shift 2 ;;
+            --alert-on)        [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CLI_SET[alert_on]=$2; shift 2 ;;
+            --alert-from)      [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CLI_SET[alert_from]=$2; shift 2 ;;
+            --attach-html)     [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CLI_SET[attach_html]=$2; shift 2 ;;
+            --attach-csv)      [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CLI_SET[attach_csv]=$2; shift 2 ;;
             -c|--conf)         [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CONF_FILE=$2; shift 2 ;;
             --port)            [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CLI_SET[port]=$2; shift 2 ;;
             -u|--user)         [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CLI_SET[user]=$2; shift 2 ;;
@@ -191,6 +223,11 @@ parse_args() {
         esac
     done
     (( ALL_DBS )) && [[ -n "$DB" ]] && die 1 "use --db NAME or --all-dbs, not both"
+    if (( ${#ALERT_CLI[@]} )); then
+        local a j=""; for a in "${ALERT_CLI[@]}"; do valid_address "$a" || die 1 "--alert-email: '$a' is not an e-mail address"; j+="${j:+,}$a"; done
+        CLI_SET[alert_emails]=$j; [[ -n "${CLI_SET[email]:-}" ]] || CLI_SET[email]=yes
+    fi
+    (( NO_EMAIL )) && CLI_SET[email]=no
     return 0
 }
 
@@ -282,6 +319,85 @@ run_db_sql() {
         -v "hidden_roles=$HIDDEN_ROLES_ARR" -v "hidden_schemas=$HIDDEN_SCHEMAS_ARR" \
         -v "max_objects=${CONF[max_objects_listed]}" -v "public_execute=${CONF[public_execute]}" || return 1
     jq -c . "$TMP/db_one.json" >>"$TMP/dbfacts.ndjson"
+}
+
+# ---------------------------------------------------------------------------- e-mail
+# The same approach as rds-backup-compliance and rds-patch-compliance: the local sendmail builds the mail (multipart: text and HTML
+# body, attachments); mail / mailx can only send the text. No password or SMTP login is needed or kept: the mail system does the sending.
+valid_address() { [[ "$1" =~ ^[^[:space:]@\;\|\&\$\`\<\>\"\'\\,]+@[^[:space:]@\;\|\&\$\`\<\>\"\'\\,]+$ ]]; }
+
+# find_mailer: mail_command if set, else sendmail first (HTML body and attachments), then mail, then mailx. Prints the command.
+find_mailer() {
+    local c
+    if [[ -n "${CONF[mail_command]}" ]]; then command -v -- "${CONF[mail_command]}" 2>/dev/null; return; fi
+    command -v sendmail 2>/dev/null && return 0
+    [[ -x /usr/sbin/sendmail ]] && { echo /usr/sbin/sendmail; return 0; }
+    for c in mail mailx; do command -v "$c" 2>/dev/null && return 0; done
+    return 1
+}
+
+# mime_attach BOUNDARY FILE NAME: one base64 attachment part.
+mime_attach() {
+    local bnd=$1 f=$2 name=$3 ctype
+    case "${f##*.}" in html) ctype="text/html; charset=UTF-8" ;; csv) ctype="text/csv; charset=UTF-8" ;; *) ctype="application/octet-stream" ;; esac
+    printf -- '\n--%s\nContent-Type: %s; name="%s"\nContent-Disposition: attachment; filename="%s"\nContent-Transfer-Encoding: base64\n\n' "$bnd" "$ctype" "$name" "$name"
+    base64 <"$f"
+}
+
+# send_email SUBJECT TEXT_FILE HTML_FILE [FILE=NAME ...]: sendmail gets multipart/mixed { alternative { text, HTML }, attachments };
+# mail / mailx get the text only. The mail command may run at most mail_timeout seconds. Returns the mail command's status.
+send_email() {
+    local subject=$1 text=$2 html=$3 to mixed alt a; shift 3
+    local -a atts=("$@") tmo=() rcpt=(); mapfile -t rcpt < <(list_words "${CONF[alert_emails]}")
+    command -v timeout >/dev/null 2>&1 && tmo=(timeout "${CONF[mail_timeout]}")
+    if [[ "${MAILER##*/}" != sendmail ]]; then
+        local -a from=(); [[ -n "${CONF[alert_from]}" ]] && from=(-r "${CONF[alert_from]}")
+        log_info "e-mail: ${MAILER##*/} sends the text summary only (install sendmail for the HTML body and attachments)"
+        "${tmo[@]}" "$MAILER" "${from[@]}" -s "$subject" -- "${rcpt[@]}" <"$text"; return
+    fi
+    to=$(IFS=,; printf '%s' "${rcpt[*]}")
+    mixed="pg_audit_$(date +%s)_$$"; alt="pg_audit_alt_$(date +%s)_$$"
+    {
+        [[ -n "${CONF[alert_from]}" ]] && printf 'From: %s\n' "${CONF[alert_from]}"
+        printf 'To: %s\nSubject: %s\nMIME-Version: 1.0\nX-Mailer: pg_audit.sh %s\n' "$to" "$subject" "$SCRIPT_VERSION"
+        if (( ${#atts[@]} )); then
+            printf 'Content-Type: multipart/mixed; boundary="%s"\n\nThis is a MIME message.\n\n' "$mixed"
+            printf -- '--%s\nContent-Type: multipart/alternative; boundary="%s"\n\n' "$mixed" "$alt"
+        else
+            printf 'Content-Type: multipart/alternative; boundary="%s"\n\n' "$alt"
+        fi
+        printf -- '--%s\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: base64\n\n' "$alt"; base64 <"$text"
+        printf -- '\n--%s\nContent-Type: text/html; charset=UTF-8\nContent-Transfer-Encoding: base64\n\n' "$alt"; base64 <"$html"
+        printf -- '\n--%s--\n' "$alt"
+        if (( ${#atts[@]} )); then
+            for a in "${atts[@]}"; do mime_attach "$mixed" "${a%%=*}" "${a#*=}"; done
+            printf -- '\n--%s--\n' "$mixed"
+        fi
+    } | "${tmo[@]}" "$MAILER" -t -oi
+}
+
+# email_report ROWS_JSON TEXT_FILE HTML_FILE SUBJECT_TAIL ATT_BASENAME HTML_REPORT CSV_REPORT: apply alert_on, then send.
+# ROWS_JSON is the list of rows of the report; the two body files are already rendered. Returns 0 (sent or not wanted) or 1 (failed).
+email_report() {
+    local rows=$1 text=$2 html=$3 tail=$4 attname=$5 report_html=$6 report_csv=$7 high day
+    high=$(jq --arg ign "${CONF[alert_ignore_expected]}" '[.[] | select(.is_finding and .severity == "HIGH" and (($ign == "yes" and .expected == "yes") | not))] | length' "$rows") || return 1
+    if [[ "${CONF[alert_on]}" == high-only && "$high" == 0 ]]; then
+        log_info "e-mail not sent: alert_on = high-only and there are no HIGH findings"
+        return 0
+    fi
+    day=$(date -u '+%Y-%m-%d')
+    local -a atts=()
+    [[ "${CONF[attach_csv]}" == yes ]] && atts+=("$report_csv=${CONF[attach_prefix]}_${attname}_$day.csv")
+    [[ "${CONF[attach_html]}" == yes ]] && atts+=("$report_html=${CONF[attach_prefix]}_${attname}_$day.html")
+    local subject="${CONF[email_subject_prefix]} $tail"
+    subject=${subject//[$'\r\n']/ }
+    local -a rcpt=(); mapfile -t rcpt < <(list_words "${CONF[alert_emails]}")
+    if send_email "$subject" "$text" "$html" "${atts[@]}"; then
+        log_info "e-mail sent to ${rcpt[*]} via ${MAILER##*/} (${#atts[@]} attachment(s))"
+    else
+        log_info "WARNING: the e-mail to ${rcpt[*]} could not be sent via ${MAILER##*/}"
+        return 1
+    fi
 }
 
 # ---------------------------------------------------------------------------- one server
@@ -379,8 +495,8 @@ audit_single() {
           expected_ssl: $essl, expected_rds_force_ssl: $efs, expected_log_connections: $elc, expected_log_disconnections: $eld,
           pgaudit_library: $lib}')
     meta_json=$(jq -n --arg server "$SERVER" --arg port "${CONF[port]}" --arg label "$label" --arg utc "$utc_txt" --arg loc "$local_txt" --arg scope "$scope_txt" \
-        --argjson dbs "$audited_json" --argjson na "$not_audited_json" \
-        '{server: $server, port: $port, label: $label, generated_utc: $utc, generated_local: $loc, scope: $scope, databases: $dbs, not_audited: $na}')
+        --argjson dbs "$audited_json" --argjson na "$not_audited_json" --argjson tf "${CONF[email_text_findings]}" \
+        '{server: $server, port: $port, label: $label, generated_utc: $utc, generated_local: $loc, scope: $scope, databases: $dbs, not_audited: $na, text_findings: $tf}')
 
     render() { jq -r --arg mode "$1" --argjson cfg "$cfg_json" --argjson meta "$meta_json" --rawfile css "$LIBDIR/report.css" --slurpfile dbs "$TMP/dbfacts.ndjson" -f "$LIBDIR/audit.jq" "$TMP/facts.json"; }
 
@@ -405,10 +521,21 @@ audit_single() {
             '{meta: ($meta + {version: $ver, report_html: $html, report_csv: $csv}), status: "ok", error: "", rows: $rows[0]}' >"$BUNDLE_OUT" \
             || die 4 "cannot write $BUNDLE_OUT"
     fi
+    local rc=0
     if (( $(jq 'length' <<<"$not_audited_json") > 0 )); then
         log_info "WARNING: $(jq 'length' <<<"$not_audited_json") database(s) could not be audited (listed in the report)"
-        exit 5
+        rc=5
     fi
+    if [[ "${CONF[email]}" == yes ]]; then   # e-mail: the report as the body, the CSV (and optionally the HTML) attached
+        local sev_line
+        [[ -s "$TMP/rows.json" ]] || render rows >"$TMP/rows.json" || die 3 "could not evaluate the audit results"
+        render email_text >"$TMP/mail.txt" && render email_html >"$TMP/mail.html" || die 3 "could not build the e-mail"
+        sev_line=$(jq -r '"HIGH \([.[] | select(.is_finding and .severity == "HIGH")] | length), MEDIUM \([.[] | select(.is_finding and .severity == "MEDIUM")] | length), LOW \([.[] | select(.is_finding and .severity == "LOW")] | length)"' "$TMP/rows.json")
+        local tail="$label: $sev_line"
+        (( $(jq 'length' <<<"$not_audited_json") > 0 )) && tail+="; $(jq 'length' <<<"$not_audited_json") database(s) not audited"
+        email_report "$TMP/rows.json" "$TMP/mail.txt" "$TMP/mail.html" "$tail" "$label" "$base.html" "$base.csv" || { (( rc == 0 || rc == 5 )) && rc=7; }
+    fi
+    exit "$rc"
 }
 
 # ---------------------------------------------------------------------------- many servers (--servers-file)
@@ -475,7 +602,7 @@ audit_multi() {
         log_info "---- server $((i + 1)) of $total: $host:$port ($scope)"
         local -a scope_args; read -r -a scope_args <<<"$scope"
         "$SCRIPT_DIR/pg_audit.sh" --server "$host" "${scope_args[@]}" --port "$port" --conf "$CONF_FILE" "${pass[@]}" \
-            --output-dir "$outdir" --bundle-out "$TMP/bundle_$i.json" </dev/null 2>"$TMP/child_$i.err" >"$TMP/child_$i.out"
+            --no-email --output-dir "$outdir" --bundle-out "$TMP/bundle_$i.json" </dev/null 2>"$TMP/child_$i.err" >"$TMP/child_$i.out"
         rc=$?
         sed 's/^/    /' "$TMP/child_$i.err" | grep -v '^    pg_audit.sh: ' >&2 || true
         if (( rc == 0 || rc == 5 )) && [[ -s "$TMP/bundle_$i.json" ]]; then
@@ -496,8 +623,8 @@ audit_multi() {
     now=$(date +%s)
     utc_txt=$(date -u -d "@$now" '+%Y-%m-%d %H:%M:%S UTC'); stamp=$(date -u -d "@$now" '+%Y%m%d_%H%M%S')
     local_txt=""; [[ -n "${CONF[display_tz]}" ]] && local_txt=$(TZ="${CONF[display_tz]}" date -d "@$now" '+%Y-%m-%d %H:%M:%S %Z')
-    jq -s --arg utc "$utc_txt" --arg loc "$local_txt" --arg sev "${CONF[severity_unreachable]}" --argjson hidden "$(list_json "${CONF[hidden_roles]}")" \
-        '{generated_utc: $utc, generated_local: $loc, severity_unreachable: $sev, hidden_roles: $hidden, servers: .}' "$TMP/bundles.ndjson" >"$TMP/multi.json" \
+    jq -s --arg utc "$utc_txt" --arg loc "$local_txt" --arg sev "${CONF[severity_unreachable]}" --argjson hidden "$(list_json "${CONF[hidden_roles]}")" --argjson tf "${CONF[email_text_findings]}" \
+        '{generated_utc: $utc, generated_local: $loc, severity_unreachable: $sev, hidden_roles: $hidden, text_findings: $tf, servers: .}' "$TMP/bundles.ndjson" >"$TMP/multi.json" \
         || die 3 "could not combine the server results"
     mrender() { jq -r --arg mode "$1" --argjson cfg '{}' --argjson meta '{}' --slurpfile dbs /dev/null --rawfile css "$LIBDIR/report.css" -f "$LIBDIR/audit.jq" "$TMP/multi.json"; }
     mrender multi_log >"$TMP/multi_log.txt" || die 3 "could not evaluate the combined results"
@@ -512,14 +639,24 @@ audit_multi() {
     printf 'Combined report (2 files):\n  %s\n  %s\n' "$base.html" "$base.csv" >&2
     local -a each=(); mapfile -t each < <(jq -r '.servers[] | select(.meta.report_html != "") | .meta.report_html, .meta.report_csv' "$TMP/multi.json")
     if (( ${#each[@]} )); then printf 'Per-server reports (%d files):\n' "${#each[@]}" >&2; printf '  %s\n' "${each[@]}" >&2; fi
+    local rc=0
     if (( n_bad > 0 )); then
         log_info "WARNING: $n_bad of $total server(s) could not be audited (flagged in the combined report)"
-        exit 6
-    fi
-    if (( n_partial > 0 )); then
+        rc=6
+    elif (( n_partial > 0 )); then
         log_info "WARNING: $n_partial server(s) had databases that could not be audited (listed in the reports)"
-        exit 5
+        rc=5
     fi
+    if [[ "${CONF[email]}" == yes ]]; then   # one e-mail for the whole run: the combined report
+        mrender multi_rows >"$TMP/multi_rows.json" && mrender multi_email_text >"$TMP/mail.txt" && mrender multi_email_html >"$TMP/mail.html" \
+            || die 3 "could not build the e-mail"
+        local sev_line tail
+        sev_line=$(jq -r '"HIGH \([.[] | select(.is_finding and .severity == "HIGH")] | length), MEDIUM \([.[] | select(.is_finding and .severity == "MEDIUM")] | length), LOW \([.[] | select(.is_finding and .severity == "LOW")] | length)"' "$TMP/multi_rows.json")
+        tail="$total server(s): $sev_line"
+        (( n_bad > 0 )) && tail+="; $n_bad server(s) not audited"
+        email_report "$TMP/multi_rows.json" "$TMP/mail.txt" "$TMP/mail.html" "$tail" combined "$base.html" "$base.csv" || { (( rc == 0 || rc == 5 )) && rc=7; }
+    fi
+    exit "$rc"
 }
 
 # ---------------------------------------------------------------------------- main

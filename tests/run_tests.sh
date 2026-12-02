@@ -464,6 +464,154 @@ bad_conf badscope 's/^servers_default_scope = .*/servers_default_scope = two wor
 bad_conf badsevun 's/^severity_unreachable = HIGH/severity_unreachable = SEVERE/' "severity_unreachable"
 rm -rf "$OUT/reports"
 
+# ---------------------------------------------------------------------------- 9c. e-mail (stub mailers, nothing is really sent)
+echo "== e-mail (stub sendmail / mail)"
+MAILOUT=$T/mailout; mkdir -p "$MAILOUT" "$T/stub"
+cat >"$T/stub/sendmail" <<STUB
+#!/bin/sh
+f=\$(mktemp "$MAILOUT/m.XXXXXX"); echo "\$*" >"\$f.args"; cat >"\$f"
+STUB
+cat >"$T/stub/mail" <<STUB
+#!/bin/sh
+f=\$(mktemp "$MAILOUT/m.XXXXXX"); echo "\$*" >"\$f.args"; cat >"\$f"
+STUB
+printf '#!/bin/sh\ncat >/dev/null\necho "mailer refused the message" >&2\nexit 1\n' >"$T/stub/failmail"
+printf '#!/bin/sh\ncat >/dev/null\nsleep 10\n' >"$T/stub/slowmail"
+chmod +x "$T/stub/sendmail" "$T/stub/mail" "$T/stub/failmail" "$T/stub/slowmail"
+sed -E "s|^mail_command =.*|mail_command = $T/stub/sendmail|; s|^alert_emails =.*|alert_emails = dba-team@example.com,oncall@example.com|; s|^alert_from =.*|alert_from = pg-audit@example.com|" "$T/test.conf" >"$T/mail.conf"
+mails() { find "$MAILOUT" -maxdepth 1 -name 'm.*' ! -name '*.args' | sort; }
+lastmail() { mails | tail -n1; }
+mailj() { python3 "$ROOT/tests/decode_mail.py" "$1"; }
+clear_mail() { rm -f "$MAILOUT"/m.*; rm -rf "$OUT/reports"; }
+ME=(--user postgres --sslmode disable)
+
+clear_mail
+run e1 --server "$SOCK" --db orders "${ME[@]}" --conf "$T/mail.conf"
+[[ $(rc e1) == 0 && -z "$(mails)" ]] && ok || bad "email = no and no --email: no mail" "rc=$(rc e1)"
+clear_mail
+PGPASSWORD=sekret-pw-123 run e2 --server "$SOCK" --db orders "${ME[@]}" --conf "$T/mail.conf" --email
+[[ $(rc e2) == 0 && $(mails | wc -l) == 1 ]] && ok || bad "--email: exit 0 and exactly one mail" "rc=$(rc e2) $(tail -3 "$OUT/e2.err")"
+EM=$(lastmail); EC=$(ls "$OUT"/reports/*.csv | head -n1); EH=$(ls "$OUT"/reports/*.html | head -n1)
+[[ "$(cat "$EM.args")" == "-t -oi" ]] && ok || bad "sendmail is called as -t -oi (recipients from the headers)" "$(cat "$EM.args")"
+HI=$(csvj "$EC" | jq '[.[] | select(.severity == "HIGH")] | length'); ME_=$(csvj "$EC" | jq '[.[] | select(.severity == "MEDIUM")] | length'); LO=$(csvj "$EC" | jq '[.[] | select(.severity == "LOW")] | length')
+mailj "$EM" | jq -e --arg s "[pg_audit] sock: HIGH $HI, MEDIUM $ME_, LOW $LO" '.subject == $s and .from == "pg-audit@example.com" and .to == "dba-team@example.com, oncall@example.com"' >/dev/null && ok || bad "subject carries the severity counts; From and To headers" "$(mailj "$EM" | jq -c '[.subject,.from,.to]') vs HIGH $HI MEDIUM $ME_ LOW $LO"
+mailj "$EM" | jq -e '.type == "multipart/mixed" and ([.parts[] | select(.multipart | not) | .type] | sort == ["text/csv", "text/html", "text/plain"])' >/dev/null && ok || bad "multipart: text and HTML body plus the CSV (HTML report not attached by default)" "$(mailj "$EM" | jq -c '[.parts[]|[.type,.filename]]')"
+mailj "$EM" | jq -e --arg h "$(sha256sum "$EC" | cut -d' ' -f1)" --arg n "pg_audit_sock_$(date -u +%Y-%m-%d).csv" 'any(.parts[]; .filename == $n and .sha256 == $h and .disposition == "attachment")' >/dev/null && ok || bad "the CSV attachment is the written CSV, named <prefix>_<server>_<date>.csv"
+mailj "$EM" | jq -e '(.parts[] | select(.type == "text/html" and .filename == null) | .text) as $b | ($b | contains("style=")) and ($b | test("<style|<script|var\\(--") | not) and ($b | contains("dev_ramesh")) and ($b | contains("&lt;script&gt;alert(1)&lt;/script&gt;")) and ($b | contains("<script>") | not)' >/dev/null && ok || bad "HTML body: inline styles only, no <style> or script, all findings, data escaped"
+mailj "$EM" | jq -e '(.parts[] | select(.type == "text/plain") | .text) | contains("HIGH findings (") and contains("dev_ramesh") and contains("Findings by check:")' >/dev/null && ok || bad "text body: counts per check and the HIGH findings"
+! grep -q 'sekret-pw-123' "$EM" "$OUT/e2.err" "$OUT/e2.out" && ok || bad "a password from the environment never appears in the mail or the console"
+grep -q 'e-mail sent to dba-team@example.com oncall@example.com via sendmail (1 attachment(s))' "$OUT/e2.err" && ok || bad "console: who it was sent to, how, attachments (no body, no secrets)"
+mailj "$EM" | jq -e '(.headers | map(ascii_downcase) | index("bcc")) == null' >/dev/null && ok || bad "no Bcc or other injected header"
+
+echo "-- attachments and switches"
+clear_mail
+run e3 --server "$SOCK" --db orders "${ME[@]}" --conf "$T/mail.conf" --email --attach-html yes
+EM=$(lastmail); EH=$(ls "$OUT"/reports/*.html | head -n1)
+mailj "$EM" | jq -e --arg h "$(sha256sum "$EH" | cut -d' ' -f1)" 'any(.parts[]; .type == "text/html" and (.filename // "" | endswith(".html")) and .sha256 == $h)' >/dev/null && ok || bad "--attach-html yes: the full HTML report is attached too"
+clear_mail
+run e4 --server "$SOCK" --db orders "${ME[@]}" --conf "$T/mail.conf" --email --attach-csv no
+mailj "$(lastmail)" | jq -e '.type == "multipart/alternative" and all(.parts[]; .filename == null)' >/dev/null && ok || bad "--attach-csv no and attach_html = no: no attachments, text + HTML only"
+clear_mail
+sed -E 's|^email = no|email = yes|' "$T/mail.conf" >"$T/mail_on.conf"
+run e5 --server "$SOCK" --db orders "${ME[@]}" --conf "$T/mail_on.conf"
+[[ $(mails | wc -l) == 1 ]] && ok || bad "email = yes in the settings file sends without --email"
+clear_mail
+run e6 --server "$SOCK" --db orders "${ME[@]}" --conf "$T/mail_on.conf" --no-email
+[[ $(rc e6) == 0 && -z "$(mails)" ]] && ok || bad "--no-email wins over email = yes"
+clear_mail
+run e6b --server "$SOCK" --db orders "${ME[@]}" --conf "$T/mail_on.conf" --no-email --email
+[[ -z "$(mails)" ]] && ok || bad "--no-email wins even when --email is also given"
+clear_mail
+run e7 --server "$SOCK" --db orders "${ME[@]}" --conf "$T/mail.conf" --alert-email ops@example.com --alert-email second@example.com
+mailj "$(lastmail)" | jq -e '.to == "ops@example.com, second@example.com"' >/dev/null && ok || bad "--alert-email (repeatable) replaces alert_emails and turns e-mail on" "$(mailj "$(lastmail)" | jq -c .to)"
+run e7b --check-conf --conf "$T/mail.conf" --email --alert-on high-only
+grep -E '^  email +yes +CLI' "$OUT/e7b.out" >/dev/null && grep -E '^  alert_on +high-only +CLI' "$OUT/e7b.out" >/dev/null && ok || bad "--check-conf shows email and alert_on from the command line"
+
+echo "-- alert_on = high-only"
+clear_mail
+run e8 --server "$SOCK" --db orders "${ME[@]}" --conf "$T/mail.conf" --email --alert-on high-only
+[[ $(mails | wc -l) == 1 ]] && ok || bad "high-only with HIGH findings: sent"
+sed -E 's/^(severity_[a-z_]+) = HIGH/\1 = LOW/' "$T/mail.conf" >"$T/nohigh.conf"
+clear_mail
+run e9 --server "$SOCK" --db orders "${ME[@]}" --conf "$T/nohigh.conf" --email --alert-on high-only
+[[ $(rc e9) == 0 && -z "$(mails)" ]] && grep -q 'e-mail not sent: alert_on = high-only and there are no HIGH findings' "$OUT/e9.err" && ok || bad "high-only without HIGH findings: not sent, says why" "$(tail -3 "$OUT/e9.err")"
+[[ -n "$(ls "$OUT"/reports/*.csv 2>/dev/null)" ]] && ok || bad "reports are still written when no e-mail is sent"
+clear_mail
+run e10 --server "$SOCK" --db orders "${ME[@]}" --conf "$T/nohigh.conf" --email
+[[ $(mails | wc -l) == 1 ]] && ok || bad "alert_on = always sends even without HIGH findings"
+sed -E 's|^expected_superusers = .*|expected_superusers = *|; s|^severity_superuser = .*|severity_superuser = HIGH|' "$T/nohigh.conf" >"$T/onlyexp.conf"
+clear_mail
+run e11 --server "$SOCK" --db orders "${ME[@]}" --conf "$T/onlyexp.conf" --email --alert-on high-only
+[[ $(mails | wc -l) == 1 ]] && ok || bad "high-only counts HIGH findings that are tagged Expected"
+clear_mail
+sed -E 's|^alert_ignore_expected = no|alert_ignore_expected = yes|' "$T/onlyexp.conf" >"$T/ignexp.conf"
+run e12 --server "$SOCK" --db orders "${ME[@]}" --conf "$T/ignexp.conf" --email --alert-on high-only
+[[ -z "$(mails)" ]] && ok || bad "alert_ignore_expected = yes: only-Expected HIGH findings do not trigger"
+
+echo "-- text-only mailer, failures"
+clear_mail
+sed -E "s|^mail_command =.*|mail_command = $T/stub/mail|" "$T/mail.conf" >"$T/mail_mailx.conf"
+run e13 --server "$SOCK" --db orders "${ME[@]}" --conf "$T/mail_mailx.conf" --email
+EM=$(lastmail)
+grep -q "^-r pg-audit@example.com -s \[pg_audit\] sock: HIGH [0-9]*, MEDIUM [0-9]*, LOW [0-9]* -- dba-team@example.com oncall@example.com$" "$EM.args" && head -n1 "$EM" | grep -q 'PostgreSQL security and permissions audit' && ok || bad "mail / mailx: text summary only, subject, recipients" "$(cat "$EM.args")"
+grep -q 'sends the text summary only' "$OUT/e13.err" && ok || bad "console says mail sends text only"
+clear_mail
+sed -E "s|^mail_command =.*|mail_command = $T/stub/failmail|" "$T/mail.conf" >"$T/mail_fail.conf"
+run e14 --server "$SOCK" --db orders "${ME[@]}" --conf "$T/mail_fail.conf" --email
+[[ $(rc e14) == 7 ]] && grep -q 'could not be sent' "$OUT/e14.err" && [[ -n "$(ls "$OUT"/reports/*.csv)" ]] && ok || bad "mailer failure: reports written, warning, exit 7" "rc=$(rc e14) $(tail -2 "$OUT/e14.err")"
+clear_mail
+sed -E "s|^mail_command =.*|mail_command = $T/stub/slowmail|; s|^mail_timeout = .*|mail_timeout = 1|" "$T/mail.conf" >"$T/mail_slow.conf"
+run e15 --server "$SOCK" --db orders "${ME[@]}" --conf "$T/mail_slow.conf" --email
+[[ $(rc e15) == 7 ]] && ok || bad "mail_timeout stops a stuck mailer: exit 7" "rc=$(rc e15)"
+
+echo "-- bad e-mail settings (exit 2 / 1, nothing audited)"
+mail_bad() {   # mail_bad NAME EXIT 'sed expression' 'text' [extra args]
+    local n=$1 code=$2 sx=$3 txt=$4; shift 4
+    sed -E "$sx" "$T/mail.conf" >"$T/mb_$n.conf"; clear_mail
+    run "mb_$n" --server "$SOCK" --db orders "${ME[@]}" --conf "$T/mb_$n.conf" "$@"
+    [[ $(rc "mb_$n") == "$code" ]] && grep -q -- "$txt" "$OUT/mb_$n.err" && [[ -z "$(ls "$OUT/reports" 2>/dev/null)" ]] && ok || bad "e-mail setting: $n" "rc=$(rc "mb_$n") $(cat "$OUT/mb_$n.err")"
+}
+mail_bad norcpt 2 's|^alert_emails =.*|alert_emails =|' "alert_emails is empty" --email
+mail_bad badrcpt 2 's|^alert_emails =.*|alert_emails = not an address|' "is not an e-mail address"
+mail_bad badfrom 2 's|^alert_from =.*|alert_from = a@x.com,b@y.com|' "alert_from"
+mail_bad badon 2 's|^alert_on = .*|alert_on = sometimes|' "alert_on"
+mail_bad badprefix 2 's|^attach_prefix = .*|attach_prefix = a/b|' "attach_prefix"
+mail_bad badsubj 2 's|^email_subject_prefix = .*|email_subject_prefix = caf\xc3\xa9|' "email_subject_prefix"
+mail_bad badtmo 2 's|^mail_timeout = .*|mail_timeout = 0|' "mail_timeout"
+mail_bad nomailer 2 "s|^mail_command =.*|mail_command = $T/stub/nothing-here|" "no mail command was found" --email
+mail_bad badcli 1 's|^email = no|email = no|' "--alert-email" --alert-email 'x y@example.com'
+mail_bad inject 1 's|^email = no|email = no|' "--alert-email" --alert-email $'a@example.com\nBcc: evil@example.com'
+clear_mail
+
+echo "-- many servers: one mail for the whole run"
+clear_mail
+run e16 --servers-file "$T/servers.txt" "${ME[@]}" --conf "$T/mail.conf" --email --attach-html yes
+[[ $(rc e16) == 6 && $(mails | wc -l) == 1 ]] && ok || bad "--servers-file --email: one mail, exit 6 stays" "rc=$(rc e16) mails=$(mails | wc -l) $(tail -3 "$OUT/e16.err")"
+EM=$(lastmail); MC=$(ls "$OUT"/reports/pg_audit_combined_*.csv | head -n1); MH=$(ls "$OUT"/reports/pg_audit_combined_*.html | head -n1)
+mailj "$EM" | jq -e '.subject | startswith("[pg_audit] 4 server(s): HIGH ") and endswith("; 1 server(s) not audited")' >/dev/null && ok || bad "multi subject: servers, counts, servers not audited" "$(mailj "$EM" | jq -c .subject)"
+mailj "$EM" | jq -e --arg c "$(sha256sum "$MC" | cut -d' ' -f1)" --arg h "$(sha256sum "$MH" | cut -d' ' -f1)" --arg d "$(date -u +%Y-%m-%d)" \
+    'any(.parts[]; .filename == "pg_audit_combined_\($d).csv" and .sha256 == $c) and any(.parts[]; .filename == "pg_audit_combined_\($d).html" and .sha256 == $h)' >/dev/null && ok || bad "multi: the combined CSV and HTML are attached"
+mailj "$EM" | jq -e '(.parts[] | select(.type == "text/html" and .filename == null) | .text) as $b | ($b | contains("Server not audited: 127.0.0.1:1")) and ($b | contains(">Servers<")) and ($b | contains("UNREACHABLE")) and ($b | test("<script|<style") | not)' >/dev/null && ok || bad "multi HTML body: server summary and the unreachable server, inline styles"
+mailj "$EM" | jq -e '(.parts[] | select(.type == "text/plain") | .text) | contains("UNREACHABLE") and contains("servers: 4 (ok 3, partial 0, not audited 1)")' >/dev/null && ok || bad "multi text body: summary per server"
+clear_mail
+run e17 --servers-file "$T/servers_ok.txt" "${ME[@]}" --conf "$T/mail.conf" --email
+[[ $(rc e17) == 0 && $(mails | wc -l) == 1 ]] && ok || bad "multi, all servers up: one mail, exit 0"
+clear_mail
+run e18 --servers-file "$T/servers_ok.txt" "${ME[@]}" --conf "$T/mail.conf" --email --no-email
+[[ -z "$(mails)" ]] && ok || bad "multi: --no-email"
+clear_mail
+run e19 --servers-file "$T/servers.txt" "${ME[@]}" --conf "$T/nohigh.conf" --email --alert-on high-only
+[[ $(rc e19) == 6 && -z "$(mails)" ]] && ok || bad "multi high-only, severity_unreachable = LOW and nothing HIGH: no mail (exit 6 stays)" "rc=$(rc e19) mails=$(mails | wc -l)"
+clear_mail
+sed -E 's|^severity_unreachable = .*|severity_unreachable = HIGH|' "$T/nohigh.conf" >"$T/nohigh_unr.conf"
+run e20 --servers-file "$T/servers.txt" "${ME[@]}" --conf "$T/nohigh_unr.conf" --email --alert-on high-only
+[[ $(rc e20) == 6 && $(mails | wc -l) == 1 ]] && ok || bad "multi high-only: an unreachable server is a HIGH finding and triggers the mail" "rc=$(rc e20) mails=$(mails | wc -l)"
+clear_mail
+run e21 --servers-file "$T/servers_ok.txt" "${ME[@]}" --conf "$T/mail_fail.conf" --email
+[[ $(rc e21) == 7 ]] && ok || bad "multi: mailer failure after a clean run: exit 7" "rc=$(rc e21)"
+clear_mail
+rm -rf "$OUT/reports"
+
 # ---------------------------------------------------------------------------- 10. settings the live server can change: pgaudit, logging, SSL
 echo "== pgaudit loaded, logging on, SSL off (server restarts)"
 settings_case() {   # settings_case NAME  (server variables set by the caller): run and leave the CSV in $SC
