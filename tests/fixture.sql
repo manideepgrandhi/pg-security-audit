@@ -34,6 +34,12 @@ CREATE ROLE "2026-12-31" LOGIN PASSWORD 'x';
 CREATE ROLE secaudit_ro LOGIN PASSWORD 'auditpw' IN ROLE pg_read_all_settings;
 CREATE ROLE iam_audit LOGIN PASSWORD 'FAKETOKEN123' IN ROLE pg_read_all_settings;
 CREATE ROLE plain_ro LOGIN PASSWORD 'plainpw';                  -- no pg_read_all_settings: cannot see shared_preload_libraries
+-- roles for the per-database checks (see tests/fixture_db.sql)
+CREATE ROLE app_inv LOGIN PASSWORD 'x';                          -- service role, matches expected_writers app_*
+CREATE ROLE readonly_bi LOGIN PASSWORD 'x';                      -- reader: listed in expected_readers
+CREATE ROLE payments_rw NOLOGIN;                                 -- group that gets write on payments
+CREATE ROLE dev_noinherit LOGIN NOINHERIT PASSWORD 'x';
+CREATE ROLE etl_bulk LOGIN PASSWORD 'x' IN ROLE pg_write_all_data;  -- writes everywhere without any grant
 CREATE DATABASE orders;
 CREATE DATABASE payments;
 CREATE DATABASE inventory;

@@ -4,15 +4,18 @@
 #   ./pg_audit.sh --server HOST --db NAME        audit one database (server-level checks run once)
 #   ./pg_audit.sh --server HOST --all-dbs        audit every database on the server (skips rdsadmin, template0, template1)
 #
-# This version runs the SERVER-LEVEL checks: superusers and rds_superuser members, CREATEROLE / CREATEDB roles,
-# login roles with no password expiry, and key settings (ssl, connection logging, pgaudit).
+# SERVER-LEVEL checks (once): superusers and rds_superuser members, CREATEROLE / CREATEDB roles, login roles with no
+# password expiry, and key settings (ssl, connection logging, pgaudit).
+# PER-DATABASE checks (each database): write privileges, DDL (CREATE on schemas, ownership), objects owned by personal
+# logins, grants to PUBLIC, and default privileges.
 # Output: one HTML report and one Excel-safe CSV, with the full path of each file printed at the end.
 #
 # Read-only: the session is a READ ONLY transaction and only catalog views are read. Nothing is installed on the server.
 # Every setting lives in pg_audit.conf (next to this script, or --conf FILE). There are no built-in values.
 # Needs: bash 4.4+, psql, jq 1.6+; the AWS CLI only with auth = iam.
 #
-# Exit codes: 0 ok, 1 usage error, 2 settings file problem, 3 cannot connect or query, 4 cannot write output.
+# Exit codes: 0 ok, 1 usage error, 2 settings file problem, 3 cannot connect or query, 4 cannot write output,
+#             5 reports written, but some databases could not be audited (--all-dbs).
 set -uo pipefail
 
 SCRIPT_VERSION="0.1.0"
@@ -59,12 +62,14 @@ USAGE
 # ---------------------------------------------------------------------------- settings
 # Every key must be in the conf file. ALLOWED lists them in the order they are shown by --check-conf.
 ALLOWED=(port user maintenance_db sslmode connect_timeout statement_timeout auth aws_profile aws_region skip_databases
-    hidden_roles personal_logins expected_superusers expected_createrole expected_no_expiry
+    hidden_schemas hidden_roles personal_logins expected_superusers expected_createrole expected_writers expected_readers expected_no_expiry
     severity_superuser severity_createrole severity_no_expiry severity_no_expiry_iam severity_ssl severity_logging severity_pgaudit
+    severity_write severity_ddl severity_personal_owner severity_public_schema_create severity_public_write severity_public_object
+    severity_public_execute severity_default_public severity_default_role severity_default_read severity_expected
     expected_ssl expected_rds_force_ssl expected_log_connections expected_log_disconnections pgaudit_library expected_pgaudit_log
-    output_dir display_tz)
+    max_objects_listed public_execute output_dir display_tz)
 # These may be empty; every other key needs a value.
-MAY_BE_EMPTY=(aws_profile aws_region expected_no_expiry display_tz personal_logins)
+MAY_BE_EMPTY=(aws_profile aws_region expected_no_expiry display_tz personal_logins hidden_schemas expected_writers expected_readers)
 declare -A CONF=()
 declare -A CLI_SET=()
 
@@ -116,7 +121,10 @@ validate_conf() {
     need_int port 1 65535; need_int connect_timeout 1 86400; need_int statement_timeout 1 86400
     need_one_of sslmode disable allow prefer require verify-ca verify-full
     need_one_of auth pgpass iam
-    for k in severity_superuser severity_createrole severity_no_expiry severity_no_expiry_iam severity_ssl severity_logging severity_pgaudit; do
+    need_int max_objects_listed 1 100
+    need_one_of public_execute yes no
+    for k in "${ALLOWED[@]}"; do
+        [[ "$k" == severity_* ]] || continue
         need_one_of "$k" HIGH MEDIUM LOW
     done
     need_one_of expected_ssl on off
@@ -137,6 +145,14 @@ validate_conf() {
 # list_words "a, b,c": one trimmed item per line. Read with read -a so * and ? stay literal (no file name expansion).
 list_words() { local -a items=(); local x; IFS=, read -r -a items <<<"$1"; for x in "${items[@]}"; do x=$(trim "$x"); [[ -n "$x" ]] && printf '%s\n' "$x"; done; return 0; }
 list_json() { list_words "$1" | jq -R . | jq -sc .; }
+
+# severity_json: the per-database severity settings as a JSON object (severity_write -> write ...).
+severity_json() {
+    local k
+    for k in write ddl personal_owner public_schema_create public_write public_object public_execute default_public default_role default_read expected; do
+        printf '%s\n%s\n' "$k" "${CONF[severity_$k]}"
+    done | jq -Rn '[inputs] | [range(0; length; 2) as $i | {(.[$i]): .[$i + 1]}] | add'
+}
 
 # ---------------------------------------------------------------------------- arguments
 SERVER=""; DB=""; ALL_DBS=0; CONF_FILE=""; CHECK_CONF=0
@@ -204,20 +220,44 @@ iam_token() {
     printf '%s' "$tok"
 }
 
-# run_audit_sql DB: run lib/server_checks.sql in DB and print its one JSON line. Connection details travel in PG* variables.
-run_audit_sql() {
-    local db=$1 rc
+# like_array GLOBS: "rds_*,pg_*" -> a PostgreSQL text[] literal of LIKE patterns, for psql -v (passed as data, never pasted into SQL).
+like_array() {
+    list_words "$1" | jq -R '
+        gsub("\\\\"; "\\\\") | gsub("%"; "\\%") | gsub("_"; "\\_") | gsub("\\*"; "%") | gsub("\\?"; "_")   # glob -> LIKE
+        | gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")                                                  # -> array element
+        | "\"" + . + "\""' | jq -rs '"{" + join(",") + "}"'
+}
+
+# run_sql DB SQLFILE OUTFILE [psql args]: run an audit SQL file in DB, JSON line to OUTFILE. Returns 0, or 1 with $SQL_ERR set.
+# Connection details travel in PG* variables, never on the command line.
+run_sql() {
+    local db=$1 sqlfile=$2 out=$3 rc; shift 3
     local -a env=(PGHOST="$SERVER" PGPORT="${CONF[port]}" PGUSER="${CONF[user]}" PGDATABASE="$db" PGSSLMODE="${CONF[sslmode]}"
         PGCONNECT_TIMEOUT="${CONF[connect_timeout]}" PGAPPNAME=pg_audit
         PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=$(( ${CONF[statement_timeout]} * 1000 ))")
     [[ "${CONF[auth]}" == iam ]] && env+=(PGPASSWORD="$IAM_TOKEN")
-    env "${env[@]}" psql -X -q -At -w -v ON_ERROR_STOP=1 -f "$LIBDIR/server_checks.sql" >"$TMP/facts.json" 2>"$TMP/psql.err"
+    env "${env[@]}" psql -X -q -At -w -v ON_ERROR_STOP=1 "$@" -f "$sqlfile" >"$out" 2>"$TMP/psql.err"
     rc=$?
     if (( rc != 0 )); then
-        local msg; msg=$(grep -m1 -E '^(psql: error|ERROR|FATAL)' "$TMP/psql.err" || head -n1 "$TMP/psql.err")
-        die 3 "cannot audit $SERVER (database $db) as ${CONF[user]}: ${msg:-psql failed (exit $rc)}"
+        SQL_ERR=$(grep -m1 -E '^(psql: error|ERROR|FATAL)' "$TMP/psql.err" || head -n1 "$TMP/psql.err")
+        SQL_ERR=${SQL_ERR:-psql failed (exit $rc)}
+        return 1
     fi
-    jq -e 'type == "object" and has("roles")' "$TMP/facts.json" >/dev/null 2>&1 || die 3 "unexpected answer from the server (not the audit JSON)"
+    jq -e 'type == "object"' "$out" >/dev/null 2>&1 || { SQL_ERR="unexpected answer from the server (not the audit JSON)"; return 1; }
+}
+
+# run_audit_sql DB: the server-level facts (lib/server_checks.sql) into $TMP/facts.json.
+run_audit_sql() {
+    run_sql "$1" "$LIBDIR/server_checks.sql" "$TMP/facts.json" || die 3 "cannot audit $SERVER (database $1) as ${CONF[user]}: $SQL_ERR"
+    jq -e 'has("roles")' "$TMP/facts.json" >/dev/null 2>&1 || die 3 "unexpected answer from the server (not the audit JSON)"
+}
+
+# run_db_sql DB: the per-database facts (lib/db_checks.sql), appended as one line to $TMP/dbfacts.ndjson.
+run_db_sql() {
+    run_sql "$1" "$LIBDIR/db_checks.sql" "$TMP/db_one.json" \
+        -v "hidden_roles=$HIDDEN_ROLES_ARR" -v "hidden_schemas=$HIDDEN_SCHEMAS_ARR" \
+        -v "max_objects=${CONF[max_objects_listed]}" -v "public_execute=${CONF[public_execute]}" || return 1
+    jq -c . "$TMP/db_one.json" >>"$TMP/dbfacts.ndjson"
 }
 
 # ---------------------------------------------------------------------------- main
@@ -231,7 +271,7 @@ main() {
 
     command -v psql >/dev/null 2>&1 || die 1 "psql not found on the PATH"
     command -v jq >/dev/null 2>&1 || die 1 "jq not found on the PATH"
-    [[ -r "$LIBDIR/server_checks.sql" && -r "$LIBDIR/audit.jq" && -r "$LIBDIR/report.css" ]] || die 1 "missing files in $LIBDIR (keep lib/ next to the script)"
+    [[ -r "$LIBDIR/server_checks.sql" && -r "$LIBDIR/db_checks.sql" && -r "$LIBDIR/audit.jq" && -r "$LIBDIR/report.css" ]] || die 1 "missing files in $LIBDIR (keep lib/ next to the script)"
     TMP=$(mktemp -d "${TMPDIR:-/tmp}/pg_audit.XXXXXX") || die 4 "cannot create a temporary folder"
 
     local -a skip=(); mapfile -t skip < <(list_words "${CONF[skip_databases]}")
@@ -255,19 +295,40 @@ main() {
     log_info "connected: PostgreSQL $version (read-only session)"
 
     local skip_json dbs_json scope_txt
+    local -a db_list=()
     skip_json=$(list_json "${CONF[skip_databases]}")
     if (( ALL_DBS )); then
         dbs_json=$(jq -c --argjson skip "$skip_json" '[.databases[] | select(.allow_conn) | .name | select(. as $n | $skip | index($n) | not)]' "$TMP/facts.json")
+        mapfile -t db_list < <(jq -r '.[]' <<<"$dbs_json")
         scope_txt="all databases ($(jq -r 'join(", ")' <<<"$dbs_json"))"
         log_info "mode: --all-dbs"
-        log_info "databases: $(jq 'length' <<<"$dbs_json") ($(jq -r 'join(", ")' <<<"$dbs_json")); skipped: ${CONF[skip_databases]//,/, }"
+        log_info "databases: ${#db_list[@]} ($(jq -r 'join(", ")' <<<"$dbs_json")); skipped: ${CONF[skip_databases]//,/, }"
     else
+        db_list=("$DB")
         scope_txt="database $DB"
         log_info "mode: --db $DB"
     fi
     log_info "hidden roles: ${CONF[hidden_roles]//,/, }"
     local pl=${CONF[personal_logins]//,/, }
     log_info "personal logins: ${pl:-(none)}"
+
+    local el=${CONF[expected_writers]//,/, }
+    log_info "expected writers: ${el:-(none)}"
+
+    # per-database checks: one read-only query per database. In --all-dbs a database that cannot be audited is reported, not fatal.
+    HIDDEN_ROLES_ARR=$(like_array "${CONF[hidden_roles]}"); HIDDEN_SCHEMAS_ARR=$(like_array "${CONF[hidden_schemas]}")
+    : >"$TMP/dbfacts.ndjson"
+    local d audited_json="[]" not_audited_json="[]"
+    for d in "${db_list[@]}"; do
+        if run_db_sql "$d"; then
+            audited_json=$(jq -c --arg d "$d" '. + [$d]' <<<"$audited_json")
+        elif (( ! ALL_DBS )); then
+            die 3 "cannot audit $SERVER (database $d) as ${CONF[user]}: $SQL_ERR"
+        else
+            log_info "database $d: NOT AUDITED: $SQL_ERR"
+            not_audited_json=$(jq -c --arg m "$d ($SQL_ERR)" '. + [$m]' <<<"$not_audited_json")
+        fi
+    done
 
     # label for file names and the header: first part of the host name, or the folder name of a socket
     local label
@@ -288,25 +349,27 @@ main() {
         --argjson hidden "$(list_json "${CONF[hidden_roles]}")" --argjson personal "$(list_json "${CONF[personal_logins]}")" \
         --argjson esu "$(list_json "${CONF[expected_superusers]}")" --argjson ecr "$(list_json "${CONF[expected_createrole]}")" \
         --argjson eno "$(list_json "${CONF[expected_no_expiry]}")" --argjson epl "$(list_json "${CONF[expected_pgaudit_log]}")" \
+        --argjson ew "$(list_json "${CONF[expected_writers]}")" --argjson er "$(list_json "${CONF[expected_readers]}")" \
+        --argjson sev "$(severity_json)" \
         --arg s1 "${CONF[severity_superuser]}" --arg s2 "${CONF[severity_createrole]}" --arg s3 "${CONF[severity_no_expiry]}" \
         --arg s4 "${CONF[severity_no_expiry_iam]}" --arg s5 "${CONF[severity_ssl]}" --arg s6 "${CONF[severity_logging]}" \
         --arg s7 "${CONF[severity_pgaudit]}" --arg essl "${CONF[expected_ssl]}" --arg efs "${CONF[expected_rds_force_ssl]}" \
         --arg elc "${CONF[expected_log_connections]}" --arg eld "${CONF[expected_log_disconnections]}" --arg lib "${CONF[pgaudit_library]}" \
         '{hidden_roles: $hidden, personal_logins: $personal, expected_superusers: $esu, expected_createrole: $ecr,
-          expected_no_expiry: $eno, expected_pgaudit_log: $epl,
-          severity: {superuser: $s1, createrole: $s2, no_expiry: $s3, no_expiry_iam: $s4, ssl: $s5, logging: $s6, pgaudit: $s7},
+          expected_no_expiry: $eno, expected_pgaudit_log: $epl, expected_writers: $ew, expected_readers: $er,
+          severity: ({superuser: $s1, createrole: $s2, no_expiry: $s3, no_expiry_iam: $s4, ssl: $s5, logging: $s6, pgaudit: $s7} + $sev),
           expected_ssl: $essl, expected_rds_force_ssl: $efs, expected_log_connections: $elc, expected_log_disconnections: $eld,
           pgaudit_library: $lib}')
     meta_json=$(jq -n --arg server "$SERVER" --arg port "${CONF[port]}" --arg label "$label" --arg utc "$utc_txt" --arg loc "$local_txt" --arg scope "$scope_txt" \
-        '{server: $server, port: $port, label: $label, generated_utc: $utc, generated_local: $loc, scope: $scope}')
+        --argjson dbs "$audited_json" --argjson na "$not_audited_json" \
+        '{server: $server, port: $port, label: $label, generated_utc: $utc, generated_local: $loc, scope: $scope, databases: $dbs, not_audited: $na}')
 
-    render() { jq -r --arg mode "$1" --argjson cfg "$cfg_json" --argjson meta "$meta_json" --rawfile css "$LIBDIR/report.css" -f "$LIBDIR/audit.jq" "$TMP/facts.json"; }
+    render() { jq -r --arg mode "$1" --argjson cfg "$cfg_json" --argjson meta "$meta_json" --rawfile css "$LIBDIR/report.css" --slurpfile dbs "$TMP/dbfacts.ndjson" -f "$LIBDIR/audit.jq" "$TMP/facts.json"; }
 
     render log >"$TMP/log.txt" || die 3 "could not evaluate the audit results"
     render html >"$TMP/report.html" || die 3 "could not build the HTML report"
     render csv >"$TMP/report.csv" || die 3 "could not build the CSV report"
     while IFS= read -r line; do log_info "$line"; done <"$TMP/log.txt"
-    log_info "per-database checks: not part of this version"
 
     local outdir=${CONF[output_dir]}
     mkdir -p -- "$outdir" || die 4 "cannot create the output folder $outdir"
@@ -317,6 +380,10 @@ main() {
     cp -- "$TMP/report.csv" "$base.csv" || die 4 "cannot write $base.csv"; written+=("$base.csv")
     printf 'Output (%d files):\n' "${#written[@]}" >&2
     printf '  %s\n' "${written[@]}" >&2
+    if (( $(jq 'length' <<<"$not_audited_json") > 0 )); then
+        log_info "WARNING: $(jq 'length' <<<"$not_audited_json") database(s) could not be audited (listed in the report)"
+        exit 5
+    fi
 }
 
 main "$@"

@@ -114,7 +114,8 @@ th {
   position: sticky;
   top: 0;
 }
-td.notes { white-space: normal; max-width: 420px; }
+td.notes { white-space: normal; max-width: 280px; }
+td.wrap { white-space: normal; max-width: 230px; overflow-wrap: anywhere; }
 td.ok { color: var(--ok); font-weight: 600; }
 td.bad { color: var(--high); font-weight: 600; }
 td.exp-yes { color: var(--exp-yes); }
@@ -144,6 +145,7 @@ tr.sev-medium td { background: color-mix(in srgb, var(--med) 7%, var(--card)); }
   margin: 6px 0 14px;
 }
 .toolbar label { color: var(--muted); font-size: 12.5px; }
+.toolbar select + label { margin-left: 8px; }
 .toolbar select {
   font-size: 13px;
   padding: 4px 6px;
@@ -155,12 +157,8 @@ tr.sev-medium td { background: color-mix(in srgb, var(--med) 7%, var(--card)); }
 .hint { color: var(--muted); font-size: 12.5px; margin: 0 0 10px; }
 #findings { scroll-margin-top: 8px; }
 section.sec { scroll-margin-top: 8px; }
-body.filter-HIGH tr.sev-medium, body.filter-HIGH tr.sev-low, body.filter-HIGH tr.sev-ok { display: none; }
-body.filter-MEDIUM tr.sev-high, body.filter-MEDIUM tr.sev-low, body.filter-MEDIUM tr.sev-ok { display: none; }
-body.filter-LOW tr.sev-high, body.filter-LOW tr.sev-medium, body.filter-LOW tr.sev-ok { display: none; }
-body.filter-UNEXP tr.is-expected { display: none; }
-body.filter-UNEXP tr.sev-ok { display: none; }
-body[class^="filter-"] tr.sev-na { display: none; }
+tr.hide { display: none; }
+.warnbox { background: color-mix(in srgb, var(--med) 14%, var(--card)); border: 1px solid var(--med); border-radius: 6px; padding: 6px 10px; margin: 0 0 10px; }
 @media (max-width: 700px) {
   header, main { padding-left: 12px; padding-right: 12px; }
 }

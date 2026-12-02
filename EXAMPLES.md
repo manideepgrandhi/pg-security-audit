@@ -41,26 +41,30 @@ orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432:*:secaudit_ro:THE_PASSW
 ./pg_audit.sh --server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com --all-dbs
 ```
 ```text
-2026-12-02 11:34:39 [INFO] server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432
-2026-12-02 11:34:39 [INFO] auth: .pgpass / PGPASSWORD (user secaudit_ro)
-2026-12-02 11:34:39 [INFO] connected: PostgreSQL 15.12 (read-only session)
-2026-12-02 11:34:39 [INFO] mode: --all-dbs
-2026-12-02 11:34:39 [INFO] databases: 4 (inventory, orders, payments, postgres); skipped: rdsadmin, template0, template1
-2026-12-02 11:34:39 [INFO] hidden roles: rdsadmin, rdsrepladmin, rds_*, pg_*
-2026-12-02 11:34:39 [INFO] personal logins: dev_*, contractor_*
-2026-12-02 11:34:39 [INFO] server checks: superusers 6, createrole/createdb 3, no password expiry 8, settings 3 finding(s)
-2026-12-02 11:34:39 [INFO] findings: 20 (HIGH 6, MEDIUM 13, LOW 1); HIGH includes 3 expected, 3 unexpected
-2026-12-02 11:34:39 [INFO] per-database checks: not part of this version
+2026-12-02 11:48:47 [INFO] server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432
+2026-12-02 11:48:47 [INFO] auth: .pgpass / PGPASSWORD (user secaudit_ro)
+2026-12-02 11:48:47 [INFO] connected: PostgreSQL 15.20 (Debian 15.20-1.pgdg13+1) (read-only session)
+2026-12-02 11:48:47 [INFO] mode: --all-dbs
+2026-12-02 11:48:47 [INFO] databases: 4 (inventory, orders, payments, postgres); skipped: rdsadmin, template0, template1
+2026-12-02 11:48:47 [INFO] hidden roles: rdsadmin, rdsrepladmin, rds_*, pg_*
+2026-12-02 11:48:47 [INFO] personal logins: dev_*, contractor_*
+2026-12-02 11:48:47 [INFO] expected writers: app_*, etl_loader
+2026-12-02 11:48:48 [INFO] server checks: superusers 6, createrole/createdb 3, no password expiry 12, settings 3 finding(s)
+2026-12-02 11:48:48 [INFO] database inventory: write 3, ddl 4, personal owners 0, public grants 3, default privs 0
+2026-12-02 11:48:48 [INFO] database orders: write 5, ddl 5, personal owners 3, public grants 2, default privs 3
+2026-12-02 11:48:48 [INFO] database payments: write 5, ddl 2, personal owners 1, public grants 1, default privs 1
+2026-12-02 11:48:48 [INFO] database postgres: write 1, ddl 0, personal owners 0, public grants 0, default privs 0
+2026-12-02 11:48:48 [INFO] findings: 63 (HIGH 26, MEDIUM 23, LOW 14); HIGH includes 3 expected, 23 unexpected
 Output (2 files):
-  /home/dba/pg-security-audit/reports/pg_audit_orders-prd_20261202_060439.html
-  /home/dba/pg-security-audit/reports/pg_audit_orders-prd_20261202_060439.csv
+  /home/dba/pg-security-audit/reports/pg_audit_orders-prd_20261202_061847.html
+  /home/dba/pg-security-audit/reports/pg_audit_orders-prd_20261202_061847.csv
 ```
 Open the files:
 
-- [samples/pg_audit_orders-prd_20261202_060439.html](samples/pg_audit_orders-prd_20261202_060439.html) (screenshot: [samples/pg_audit_orders-prd_20261202_060439.png](samples/pg_audit_orders-prd_20261202_060439.png))
-- [samples/pg_audit_orders-prd_20261202_060439.csv](samples/pg_audit_orders-prd_20261202_060439.csv)
+- [samples/pg_audit_orders-prd_20261202_061847.html](samples/pg_audit_orders-prd_20261202_061847.html) (screenshot: [samples/pg_audit_orders-prd_20261202_061847.png](samples/pg_audit_orders-prd_20261202_061847.png))
+- [samples/pg_audit_orders-prd_20261202_061847.csv](samples/pg_audit_orders-prd_20261202_061847.csv)
 
-`findings` counts HIGH, MEDIUM and LOW findings. `HIGH includes 3 expected` means three HIGH rows are roles listed in `expected_superusers`; they stay in the report, tagged `Expected = yes`. The server-level checks run once, however many databases there are.
+`findings` counts HIGH, MEDIUM and LOW findings. `HIGH includes 3 expected` means three HIGH rows are roles listed in `expected_superusers`; they stay in the report, tagged `Expected = yes`. The server-level checks run once, however many databases there are; each database gets its own summary line (`write 5` = five Write privileges rows, and so on).
 
 ## 4. IAM login (Aurora)
 
@@ -74,7 +78,7 @@ The token is made with `aws rds generate-db-auth-token` (region taken from the h
 
 ## 5. Reading the CSV
 
-The header has 22 columns (the per-database checks in the next release use the same columns):
+The header has 22 columns (server-level and per-database rows share them):
 ```text
 "check","severity","server","database","role","can_login","auth","valid_until","rolsuper","member_of","setting","current_value","expected_value","status","object_type","schema","object","privilege","how_granted","expected","notes","collected_at"
 ```
@@ -84,7 +88,37 @@ One finding, as it appears in the file:
 ```
 Excel-safe rules: `collected_at` is written as `="2026-12-02 06:04:39 UTC"` so Excel does not turn it into a date. A role named `0123` is written `="0123"`, and a role named `-lead` or `=HYPERLINK(...)` is written with a leading apostrophe so it is text and never a formula. (Google Sheets may show the formula text for `="..."` cells.)
 
-## 6. When something is wrong
+### A per-database finding
+
+```text
+"Write privileges","HIGH","orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com","orders","dev_ramesh","yes","","","","","","","","","table","app","app.customers, app.orders, app.scratch_orders, app.tmp_fix_2025","INSERT, UPDATE, DELETE, TRUNCATE","direct","no","not in expected_writers; personal login; 4 tables","=""2026-12-02 06:18:47 UTC"""
+```
+Read it as: in database `orders`, the personal login `dev_ramesh` can INSERT, UPDATE, DELETE and TRUNCATE four tables in schema `app`, granted directly, and the role is not an expected writer, so HIGH. The same table for an expected role (`app_inv`) is listed with `Expected = yes` and severity LOW.
+
+How rights reach a role is in `how_granted`: `direct`, `ownership`, `inherited (payments_rw)` (the role is a member of that group), `inherited (pg_write_all_data)`, `PUBLIC`, `PUBLIC (default)` (only the PostgreSQL default for functions) or `default (grantor app_inv, grantee PUBLIC)` for `ALTER DEFAULT PRIVILEGES`.
+
+## 6. Which databases were audited
+
+If the login cannot connect to one database, the others are still audited, the reports are written, and the exit code is `5`:
+```text
+$ ./pg_audit.sh --server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com --all-dbs; echo $?
+...
+2026-12-02 12:03:10 [INFO] database inventory: NOT AUDITED: psql: error: connection to server at "orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com" (10.0.1.25), port 5432 failed: FATAL:  permission denied for database "inventory"
+...
+2026-12-02 12:03:11 [INFO] WARNING: 1 database(s) could not be audited (listed in the report)
+5
+```
+The HTML report shows a warning box with the same message, so a missing database is never mistaken for a clean one.
+
+## 7. Quieter report
+
+To leave function EXECUTE for PUBLIC out of the report (every database has some, because PostgreSQL grants it by default), and to treat your ETL logins as expected, in `pg_audit.conf`:
+```text
+public_execute = no
+expected_writers = app_*,etl_*
+```
+
+## 8. When something is wrong
 
 ```text
 $ ./pg_audit.sh --server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com --db rdsadmin
@@ -102,4 +136,4 @@ pg_audit.sh: auth = iam needs sslmode = require, verify-ca or verify-full (found
 $ ./pg_audit.sh --server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com --db orders
 pg_audit.sh: cannot audit orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com (database orders) as secaudit_ro: psql: error: connection to server at "orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com" (10.0.1.25), port 5432 failed: FATAL:  password authentication failed for user "secaudit_ro"
 ```
-No report files are written when the run stops with an error (exit codes: 1 usage, 2 settings, 3 connection or query, 4 output).
+No report files are written when the run stops with an error (exit codes: 1 usage, 2 settings, 3 connection or query, 4 output; 5 means the reports were written but a database was not audited).
