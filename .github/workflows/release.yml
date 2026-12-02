@@ -1,0 +1,50 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to (re)build the release for, e.g. v1.0.0'
+        required: true
+# least privilege: read-only by default, write only for the job that publishes
+permissions:
+  contents: read
+jobs:
+  zip:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # pinned to a full commit SHA (tags are mutable); bump SHA and comment together
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: Build pg-security-audit.zip (runtime files only)
+        run: |
+          set -euo pipefail
+          D=dist/pg-security-audit; mkdir -p "$D"
+          # runtime only: no samples/, tests/, whats-new/, .github/
+          for f in pg_audit.sh lib README.md EXAMPLES.md CHANGELOG.md pg_audit.conf LICENSE; do
+            [ -e "$f" ] && cp -a "$f" "$D/"
+          done
+          chmod +x "$D"/*.sh
+          cd dist && zip -rqX pg-security-audit.zip pg-security-audit
+          unzip -Z pg-security-audit.zip
+          ! unzip -Z1 pg-security-audit.zip | grep -E '/(docs|samples|tests|whats-new|\.github)/'
+          sha256sum pg-security-audit.zip > pg-security-audit.zip.sha256
+          sha256sum -c pg-security-audit.zip.sha256
+          unzip -q pg-security-audit.zip -d check
+          ./check/pg-security-audit/pg_audit.sh --version
+          ./check/pg-security-audit/pg_audit.sh --check-conf >/dev/null
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/pg-security-audit.zip dist/pg-security-audit.zip.sha256 --clobber
+          else
+            gh release create "$TAG" dist/pg-security-audit.zip dist/pg-security-audit.zip.sha256 --title "$TAG" --notes "pg-security-audit $TAG. CloudShell: curl -fsSLO https://github.com/${{ github.repository }}/releases/latest/download/pg-security-audit.zip && curl -fsSLO https://github.com/${{ github.repository }}/releases/latest/download/pg-security-audit.zip.sha256 && sha256sum -c pg-security-audit.zip.sha256 && unzip -oq pg-security-audit.zip && cd pg-security-audit"
+          fi
