@@ -126,6 +126,10 @@ PG_BINDIR=/usr/lib/postgresql/17/bin tests/run_tests.sh
 
 It needs a PostgreSQL server install (`initdb`, `pg_ctl`, `postgres`), `psql`, `jq`, `python3`, `openssl` and `gcc`. Tested on PostgreSQL 14, 15, 16 and 17.
 
+### CI
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every pull request and on every push to `main`: `shellcheck -S warning` on the scripts, then `tests/run_tests.sh` on a matrix of PostgreSQL 14, 15, 16 and 17 (PGDG packages on `ubuntu-24.04`). Run the same two commands locally before you push.
+
 ## License
 
 MIT
