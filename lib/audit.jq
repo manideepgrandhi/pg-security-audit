@@ -1,4 +1,6 @@
 # lib/audit.jq - evaluates the facts from lib/server_checks.sql and renders one output mode.
+# E-mail (--email): modes email_html and email_text (one server), multi_email_html and multi_email_text (many servers): the report as
+# an e-mail-safe HTML body (inline styles only, no script) and a plain-text version.
 # Many servers (--servers-file): modes multi_html, multi_csv, multi_log; the input is the combined JSON that pg_audit.sh builds
 # from every server's rows (see "many servers" below) and cfg, meta and dbs are not used.
 #   jq -r --arg mode MODE --argjson cfg CFG --argjson meta META --rawfile css lib/report.css --slurpfile dbs DBFACTS -f lib/audit.jq FACTS
@@ -405,8 +407,106 @@ def multi_html:
     + "  <h2>Findings by check</h2>\n  <div class=\"cards\">\($checkcards)</div>\n\($secs)\n</main>\n"
     + "<script>\n(function () {\n  var s = document.getElementById('f-sev'), v = document.getElementById('f-srv'), d = document.getElementById('f-db');\n  function apply() {\n    var sv = s.value, srv = v.value, db = d ? d.value : '';\n    document.querySelectorAll('tbody tr[data-sev]').forEach(function (r) {\n      var ok = true;\n      if (sv === 'UNEXP') ok = r.dataset.f === '1' && r.dataset.exp !== 'yes'; else if (sv) ok = r.dataset.sev === sv;\n      if (ok && srv) ok = r.dataset.srv === srv;\n      if (ok && db) ok = r.dataset.db === db || r.dataset.db === '(server)';\n      r.classList.toggle('hide', !ok);\n    });\n  }\n  s.addEventListener('change', apply);\n  v.addEventListener('change', apply);\n  if (d) d.addEventListener('change', apply);\n})();\n</script>\n</body>\n</html>";
 
+# ---------------------------------------------------------------------------- e-mail bodies
+# Mail clients drop <style> rules, CSS variables and scripts, so the e-mail body is the same report written with inline styles only.
+def em_color($s): {HIGH: "#b42318", MEDIUM: "#b54708", LOW: "#3538cd"}[$s] // "#475467";
+def em_bg($r): if $r.is_finding then ({HIGH: "#fef3f2", MEDIUM: "#fffaeb"}[$r.severity] // "#ffffff") else "#ffffff" end;
+def em_badge($r):
+  (if $r.is_finding then $r.severity elif $r.status == "OK" then "OK" elif $r.status == "N/A" then "N/A" else "" end) as $l
+  | if $l == "" then "" else "<span style=\"display:inline-block;padding:1px 7px;border-radius:9px;background:\(if $l == "OK" then "#067647" elif $l == "N/A" then "#667085" else em_color($l) end);color:#ffffff;font-size:11px;font-weight:700;\">\($l | esc)</span>" end;
+def em_td($c; $r):
+  "<td style=\"padding:5px 8px;border-bottom:1px solid #eaecf0;font-size:12px;vertical-align:top;\(if $c == "notes" or $c == "object" or $c == "how_granted" then "" else "white-space:nowrap;" end)\(if $c == "expected" and $r.expected == "yes" then "color:#067647;" else "" end)\">"
+  + (if $c == "severity" then em_badge($r) else ($r[$c] | esc) end) + "</td>";
+def em_table($s; $sr):
+  (findings($sr) | length) as $sn
+  | "<tr><td style=\"padding:18px 0 4px 0;font-size:16px;font-weight:700;color:#101828;\">\($s.title | esc) <span style=\"font-size:12px;font-weight:400;color:#667085;\">\($sn) finding\(if $sn == 1 then "" else "s" end)</span></td></tr>"
+  + "<tr><td style=\"padding:0 0 6px 0;font-size:12px;color:#667085;\">\($s.desc | esc)</td></tr>"
+  + "<tr><td><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"border:1px solid #d0d5dd;border-collapse:collapse;\"><tr>"
+  + ([ $s.cols[] | "<th align=\"left\" style=\"padding:5px 8px;background:#f2f4f7;border-bottom:1px solid #d0d5dd;font-size:11px;color:#344054;white-space:nowrap;\">\(colname)</th>" ] | join(""))
+  + "</tr>"
+  + (if ($sr | length) == 0 then "<tr><td colspan=\"\($s.cols | length)\" style=\"padding:6px 8px;font-size:12px;color:#667085;\">No rows.</td></tr>"
+     else ([ $sr[] | . as $r | "<tr style=\"background:\(em_bg($r));\">\([ $s.cols[] | em_td(.; $r) ] | join(""))</tr>" ] | join("")) end)
+  + "</table></td></tr>";
+def em_stat($n; $l; $color): "<td align=\"center\" style=\"padding:8px 14px;border:1px solid #d0d5dd;\"><div style=\"font-size:22px;font-weight:700;color:\($color);\">\($n | esc)</div><div style=\"font-size:11px;color:#475467;\">\($l | esc)</div></td>";
+def em_warn($txt): "<tr><td style=\"padding:8px 0;\"><div style=\"padding:8px 12px;border:1px solid #fec84b;background:#fffaeb;color:#93370d;font-size:12px;\">\($txt | esc)</div></td></tr>";
+def em_page($title; $sub; $stats; $warns; $summary; $secs):
+  "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>\($title | esc)</title></head>\n"
+  + "<body style=\"margin:0;padding:0;background:#ffffff;font-family:Arial,Helvetica,sans-serif;color:#1d2939;\">\n"
+  + "<table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"max-width:980px;\">\n"
+  + "<tr><td style=\"padding:16px 20px;background:#1d2939;color:#ffffff;\"><div style=\"font-size:20px;font-weight:700;\">\($title | esc)</div><div style=\"font-size:12px;margin-top:4px;opacity:.9;\">\($sub | esc)</div></td></tr>\n"
+  + "<tr><td style=\"padding:10px 20px;\"><table role=\"presentation\" cellspacing=\"0\" cellpadding=\"0\" width=\"100%\">\n"
+  + "<tr><td><table role=\"presentation\" cellspacing=\"6\" cellpadding=\"0\"><tr>\($stats)</tr></table></td></tr>\n"
+  + ([ $warns[] | em_warn(.) ] | join(""))
+  + $summary + $secs
+  + "<tr><td style=\"padding:14px 0;font-size:11px;color:#667085;\">Read-only audit by pg_audit.sh. The attached HTML report (when attached) has filters; the CSV opens in Excel.</td></tr>\n"
+  + "</table></td></tr></table></body></html>\n";
+def em_stats($rs): sev_counts($rs) as $c
+  | em_stat((findings($rs) | length); "Findings"; "#101828") + em_stat($c.h; "HIGH"; em_color("HIGH")) + em_stat($c.m; "MEDIUM"; em_color("MEDIUM")) + em_stat($c.l; "LOW"; em_color("LOW"));
+
+# plain text: counts per check and the first HIGH findings (the number comes from the setting email_text_findings)
+def em_text_body($rs; $limit):
+  sev_counts($rs) as $c
+  | ([ findings($rs)[] | select(.severity == "HIGH") ]) as $hi
+  | ( "Findings: \(findings($rs) | length) (HIGH \($c.h), MEDIUM \($c.m), LOW \($c.l)); HIGH includes \($c.h - $c.uh) expected, \($c.uh) unexpected",
+      "",
+      "Findings by check:",
+      ( msections[] | . as $s | select($s.id != "reach" or ([ $rs[] | select(.check == $s.title) ] | length) > 0)
+        | "  \($s.title): \([ findings([ $rs[] | select(.check == $s.title) ])[] ] | length)" ),
+      "",
+      (if ($hi | length) == 0 then "No HIGH findings."
+       else "HIGH findings (\([$limit, ($hi | length)] | min) of \($hi | length)):",
+            ( $hi[:$limit][] | "- \(.check)" + (if .server != null and .server != "" then " | \(.server)" else "" end)
+                + (if .database != "(server)" then " | database \(.database)" else "" end)
+                + ([ .role, .setting, .object, .privilege, (if .how_granted != "" then "(\(.how_granted))" else "" end) ] | map(select(. != null and . != "")) | if length > 0 then " | " + join(" ") else "" end)
+                + (if .expected == "yes" then " [Expected]" else "" end)
+                + (if .notes != "" then " -- " + .notes else "" end) ),
+            (if ($hi | length) > $limit then "... and \($hi | length - $limit) more: see the CSV / HTML report" else empty end) end) );
+
+def email_html:
+  . as $facts | rows as $rs
+  | em_page("PostgreSQL security and permissions audit: \($meta.label)";
+            "Generated \($meta.generated_utc)\(if $meta.generated_local != "" then " | " + $meta.generated_local else "" end) | \($meta.server):\($meta.port) | PostgreSQL \($facts.server_version) | \($meta.scope) | read-only";
+            em_stats($rs); [ $meta.not_audited[] | "Not audited: \(.)" ]; "";
+            [ sections[] | . as $s | em_table($s; [ $rs[] | select(.check == $s.title) ]) ] | join("\n"));
+def email_text:
+  . as $facts | rows as $rs
+  | ( "PostgreSQL security and permissions audit: \($meta.label)",
+      "Server: \($meta.server):\($meta.port) | PostgreSQL \($facts.server_version) | \($meta.scope)",
+      "Generated: \($meta.generated_utc)\(if $meta.generated_local != "" then " | " + $meta.generated_local else "" end)",
+      ( $meta.not_audited[] | "NOT AUDITED: \(.)" ),
+      "", em_text_body($rs; $meta.text_findings) );
+
+def multi_email_html:
+  . as $in | [ mrows ] as $rs
+  | ($in.servers | length) as $ns | ([ $in.servers[] | select(srv_down) ] | length) as $bad
+  | ( "<tr><td style=\"padding:18px 0 4px 0;font-size:16px;font-weight:700;color:#101828;\">Servers</td></tr><tr><td><table role=\"presentation\" width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"border:1px solid #d0d5dd;border-collapse:collapse;\"><tr>"
+      + ([ "Server", "Status", "PostgreSQL", "Databases", "HIGH", "MEDIUM", "LOW", "Unexpected HIGH" ] | map("<th align=\"left\" style=\"padding:5px 8px;background:#f2f4f7;border-bottom:1px solid #d0d5dd;font-size:11px;color:#344054;\">\(.)</th>") | join(""))
+      + "</tr>"
+      + ([ $in.servers[] | . as $s | [ $s.rows[] ] as $sr | sev_counts($sr) as $k
+           | "<tr style=\"background:\(if $s | srv_down then "#fef3f2" elif $s.status == "partial" then "#fffaeb" else "#ffffff" end);\">"
+             + ([ "\($s.meta.server):\($s.meta.port)", ($s | srv_status_txt), $s.meta.version, (if $s | srv_down then $s.error else ($s.meta.databases | join(", ")) end), ($k.h | tostring), ($k.m | tostring), ($k.l | tostring), ($k.uh | tostring) ]
+                | map("<td style=\"padding:5px 8px;border-bottom:1px solid #eaecf0;font-size:12px;vertical-align:top;\">\(esc)</td>") | join("")) + "</tr>" ] | join(""))
+      + "</table></td></tr>" ) as $summary
+  | em_page("PostgreSQL security and permissions audit: \($ns) server\(if $ns == 1 then "" else "s" end)";
+            "Generated \($in.generated_utc)\(if $in.generated_local != "" then " | " + $in.generated_local else "" end) | combined report | read-only";
+            em_stats($rs);
+            ([ $in.servers[] | select(srv_down) | "Server not audited: \(.meta.server):\(.meta.port) (\(.error))" ] + [ $in.servers[] | select(.status == "partial") | . as $s | $s.meta.not_audited[] | "Database not audited: \($s.meta.server): \(.)" ]);
+            $summary;
+            [ msections[] | . as $s | select($s.id != "reach" or $bad > 0) | em_table($s; [ $rs[] | select(.check == $s.title) ]) ] | join("\n"));
+def multi_email_text:
+  . as $in | [ mrows ] as $rs
+  | ( "PostgreSQL security and permissions audit: \($in.servers | length) server(s)",
+      "Generated: \($in.generated_utc)\(if $in.generated_local != "" then " | " + $in.generated_local else "" end)",
+      "",
+      ( multi_log ),
+      ( $in.servers[] | select(.status == "partial") | . as $s | $s.meta.not_audited[] | "DATABASE NOT AUDITED: \($s.meta.server): \(.)" ),
+      "", em_text_body($rs; $in.text_findings) );
+
 # ---------------------------------------------------------------------------- main
 if $mode == "multi_log" then multi_log
+elif $mode == "multi_rows" then [ mrows ]
+elif $mode == "multi_email_html" then multi_email_html
+elif $mode == "multi_email_text" then multi_email_text
 elif $mode == "multi_csv" then multi_csv
 elif $mode == "multi_html" then multi_html
 else
@@ -417,5 +517,7 @@ else
     ($rs[] | . + {server: $meta.server, collected_at: $meta.generated_utc} | [ . as $r | csv_cols[] | $r[.] ] | csvrow)
   elif $mode == "log" then log($rs)
   elif $mode == "html" then ($facts | html($rs))
+  elif $mode == "email_html" then ($facts | email_html)
+  elif $mode == "email_text" then ($facts | email_text)
   else error("unknown mode \($mode)") end
 end

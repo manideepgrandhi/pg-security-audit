@@ -2,7 +2,7 @@
 
 `pg_audit.sh` is a **read-only** security and permissions audit for PostgreSQL and Aurora PostgreSQL. You give it a server and a database (or `--all-dbs`) and it writes one HTML report and one Excel-safe CSV, and prints the full path of both.
 
-**Status:** server-level checks, per-database checks and multi-server runs (`--servers-file`) are in this version.
+**Status:** server-level checks, per-database checks, multi-server runs (`--servers-file`) and e-mail of the report are in this version.
 
 ![HTML report: summary cards, findings by check, one table per check](samples/pg_audit_orders-prd_20261202_061847.png)
 
@@ -86,12 +86,15 @@ pg_audit.sh --server HOST --all-dbs [options]
 | `-d, --db NAME` | Audit this one database. Refused if it is in `skip_databases` |
 | `-a, --all-dbs` | Audit every database that accepts connections, except `skip_databases` (`rdsadmin`, `template0`, `template1`) |
 | `-f, --servers-file FILE` | Audit every server in the file (see [Many servers](#many-servers)). Replaces `--server`. Also settable as `servers_file` in `pg_audit.conf` |
+| `--email`, `--no-email` | E-mail the report for this run, or never (see [E-mail](#e-mail)) |
+| `--alert-email ADDR` | Send to ADDR instead of `alert_emails` (repeatable); implies `--email` |
+| `--alert-on WHEN`, `--alert-from ADDR`, `--attach-html YES\|NO`, `--attach-csv YES\|NO` | Replace the matching e-mail setting for this run |
 | `-c, --conf FILE` | Settings file (default: `pg_audit.conf` next to the script) |
 | `--port`, `-u/--user`, `--sslmode`, `--auth`, `--aws-profile`, `--aws-region`, `-o/--output-dir` | Replace one setting for this run |
 | `--check-conf` | Check the settings and show the values in effect, then stop (no connection) |
 | `-V`, `-h` | Version, help |
 
-Exit codes: `0` ok, `1` usage error, `2` settings problem, `3` cannot connect or query, `4` cannot write the reports, `6` (with `--servers-file`) the reports are written but at least one server could not be audited, `5` (with `--all-dbs`, or a server in a `--servers-file` run) reports written, but at least one database could not be audited (for example the login has no CONNECT right). Those databases are named on the console and in a warning at the top of the HTML report.
+Exit codes: `0` ok, `1` usage error, `2` settings problem, `3` cannot connect or query, `4` cannot write the reports, `6` (with `--servers-file`) the reports are written but at least one server could not be audited, `7` the reports are written but the e-mail could not be sent (6 stays 6), `5` (with `--all-dbs`, or a server in a `--servers-file` run) reports written, but at least one database could not be audited (for example the login has no CONNECT right). Those databases are named on the console and in a warning at the top of the HTML report.
 
 The server-level checks run once, even with `--all-dbs`; the per-database checks run in every database, and the console prints one summary line per database.
 
@@ -122,9 +125,27 @@ reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com --db reports --port 5433
 - A server that cannot be reached or audited does not stop the run. It is flagged in the console (`SERVER NOT AUDITED`), in a warning at the top of the combined HTML, in its summary row (`UNREACHABLE`) and as a row `Servers not reached` in the CSV, at `severity_unreachable` (HIGH). The run exits with **6**. If every server worked but some had databases that could not be opened, the exit code is **5**.
 - Two lines with the same host and port are refused. Report files are never overwritten: if two servers would get the same file name in the same second, the second one gets `_2`.
 
+### E-mail
+
+`--email` (or `email = yes` in `pg_audit.conf`) e-mails the report when the run has finished. The mail has the report as its body (HTML, with a plain-text version for clients that need one) and the CSV attached; `attach_html = yes` attaches the full interactive HTML report as well. With `--servers-file` one mail is sent for the whole run, with the combined report.
+
+```bash
+./pg_audit.sh --server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com --all-dbs --email
+./pg_audit.sh --servers-file servers.txt --email --alert-on high-only
+./pg_audit.sh --server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com --db orders --alert-email dba-team@example.com
+```
+
+- **Mail system.** Same approach as rds-backup-compliance and rds-patch-compliance: the local `sendmail` builds the message (text and HTML body, attachments); if there is no `sendmail`, `mail` or `mailx` sends the text summary only. `mail_command` names the command to use; empty means look for `sendmail`, then `mail`, then `mailx`. There is no SMTP login: the mail system does the sending, so no mail password is kept anywhere.
+- **Settings** (all in the *E-mail* section of `pg_audit.conf`): `email`, `alert_emails`, `alert_from`, `alert_on`, `alert_ignore_expected`, `attach_html`, `attach_csv`, `attach_prefix`, `mail_command`, `mail_timeout`, `email_subject_prefix`, `email_text_findings`. `--no-email` always switches e-mail off for one run.
+- **When.** `alert_on = always` sends after every run. `alert_on = high-only` sends only when the run has HIGH findings, expected ones included; set `alert_ignore_expected = yes` to leave HIGH findings tagged `Expected = yes` (your DBAs) out of that count. With `--servers-file`, a server that could not be reached is a HIGH finding (`severity_unreachable`), so it triggers the mail. When nothing is sent the console says why; the reports are written either way.
+- **Body.** The HTML body uses inline styles only (mail clients drop `<style>` blocks and scripts), lists every finding with the same severities and Expected tags as the report, and escapes everything the server returned. The text version gives the counts per check and the first `email_text_findings` HIGH findings.
+- **Subject.** `<email_subject_prefix> <server>: HIGH n, MEDIUM n, LOW n`, with `; N database(s) not audited` or `; N server(s) not audited` added when that happened. Attachments are named `<attach_prefix>_<server>_<YYYY-MM-DD>.csv` / `.html` (`combined` instead of the server name for `--servers-file`).
+- **Secrets.** Nothing secret goes into the mail or the console: the password, `PGPASSWORD` and IAM tokens are never read into the report, and the console shows only the recipients, the mail command's name and the number of attachments. Addresses are checked before use (no spaces, quotes, commas or line breaks), so a header cannot be injected.
+- **Failure.** If the mail command fails or runs longer than `mail_timeout`, the reports stay on disk, a warning says so, and the exit code is `7` (unless it was already `6`).
+
 ## Settings
 
-All settings are in [`pg_audit.conf`](pg_audit.conf), each with a short comment: connection (`port`, `user`, `sslmode`, timeouts), login method, `skip_databases`, `servers_file` and `servers_default_scope` (many servers), `hidden_schemas`, hidden roles, personal-login patterns, the `expected_*` role lists (including `expected_writers` and `expected_readers`), severity per kind of finding (including `severity_unreachable`), the expected server settings, `max_objects_listed`, `public_execute` (`no` leaves function EXECUTE out of the PUBLIC check), `output_dir` and `display_tz`. The script has no built-in values: a missing or unknown setting stops the run with a clear message. Command-line options replace a value for one run.
+All settings are in [`pg_audit.conf`](pg_audit.conf), each with a short comment: connection (`port`, `user`, `sslmode`, timeouts), login method, `skip_databases`, `servers_file` and `servers_default_scope` (many servers), `hidden_schemas`, hidden roles, personal-login patterns, the `expected_*` role lists (including `expected_writers` and `expected_readers`), severity per kind of finding (including `severity_unreachable`), the expected server settings, `max_objects_listed`, `public_execute` (`no` leaves function EXECUTE out of the PUBLIC check), the e-mail settings, `output_dir` and `display_tz`. The script has no built-in values: a missing or unknown setting stops the run with a clear message. Command-line options replace a value for one run.
 
 ## Output
 
@@ -143,7 +164,7 @@ The console prints each step and, at the end, the full path of every file writte
 PG_BINDIR=/usr/lib/postgresql/17/bin tests/run_tests.sh
 ```
 
-It starts two throw-away servers for the `--servers-file` tests (`tests/fixture_b.sql` is the second one). It needs a PostgreSQL server install (`initdb`, `pg_ctl`, `postgres`), `psql`, `jq`, `python3`, `openssl` and `gcc`. Tested on PostgreSQL 14, 15, 16 and 17.
+It uses stub `sendmail` / `mail` commands for the e-mail tests (nothing is sent) and starts two throw-away servers for the `--servers-file` tests (`tests/fixture_b.sql` is the second one). It needs a PostgreSQL server install (`initdb`, `pg_ctl`, `postgres`), `psql`, `jq`, `python3`, `openssl` and `gcc`. Tested on PostgreSQL 14, 15, 16 and 17.
 
 ### CI
 

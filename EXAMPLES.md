@@ -141,6 +141,76 @@ exit 6
 
 To use the file from the settings file instead of the command line, set `servers_file = ./servers.txt` in `pg_audit.conf`; then `./pg_audit.sh` needs no other argument. A line without `--db` / `--all-dbs` uses `servers_default_scope`; `--db NAME` or `--all-dbs` on the command line replaces that default for the run.
 
+## 5c. E-mail the report
+
+Settings in `pg_audit.conf` (the same style as rds-patch-compliance):
+```text
+email = no
+alert_emails = dba-team@example.com,oncall@example.com
+alert_from = pg-audit@example.com
+alert_on = always              # or high-only
+attach_csv = yes
+attach_html = yes
+```
+```bash
+./pg_audit.sh --servers-file servers.txt --email
+```
+One mail is sent for the whole run. What arrives:
+```text
+From: pg-audit@example.com
+To: dba-team@example.com, oncall@example.com
+Subject: [pg_audit] 3 server(s): HIGH 36, MEDIUM 38, LOW 18; 1 server(s) not audited
+Attachments: pg_audit_combined_2026-12-02.csv, pg_audit_combined_2026-12-02.html
+```
+The body is the report with inline styles ([samples/pg_audit_email_20261202_070252.html](samples/pg_audit_email_20261202_070252.html), screenshot: [samples/pg_audit_email_20261202_070252.png](samples/pg_audit_email_20261202_070252.png)). The plain-text version starts like this ([full text](samples/pg_audit_email_20261202_070252.txt)):
+```text
+PostgreSQL security and permissions audit: 3 server(s)
+Generated: 2026-12-02 07:02:52 UTC | 2026-12-02 12:32:52 IST
+
+server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432: OK; 4 database(s); findings 75 (HIGH 28, MEDIUM 33, LOW 14)
+server billing-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432: OK; 3 database(s); findings 16 (HIGH 7, MEDIUM 5, LOW 4)
+server reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432: UNREACHABLE (cannot audit reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com (database orders) as secaudit_ro: psql: error: connection to server at "reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com" (10.0.3.17), port 5432 failed: Connection timed out)
+servers: 3 (ok 2, partial 0, not audited 1); findings: 92 (HIGH 36, MEDIUM 38, LOW 18)
+
+Findings: 92 (HIGH 36, MEDIUM 38, LOW 18); HIGH includes 5 expected, 31 unexpected
+
+Findings by check:
+  Superusers and rds_superuser members: 9
+  Roles with CREATEROLE or CREATEDB: 7
+  Login roles with no password expiry: 23
+  Key settings: 5
+  Write privileges: 17
+  DDL (CREATE on schema, ownership): 13
+  Objects owned by personal logins: 5
+  Grants to PUBLIC: 8
+  Default privileges: 4
+  Servers not reached: 1
+
+HIGH findings (36 of 36):
+- Superusers and rds_superuser members | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | =HYPERLINK("http://x","y") -- rds_superuser member; not in expected_superusers
+- Superusers and rds_superuser members | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | app_orders -- rds_superuser member; not in expected_superusers
+- Superusers and rds_superuser members | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | dba_manideep [Expected] -- rds_superuser member; listed in expected_superusers
+- Superusers and rds_superuser members | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | dba_oncall [Expected] -- rds_superuser member; listed in expected_superusers
+- Superusers and rds_superuser members | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | dev_nested -- rds_superuser member; not in expected_superusers; personal login
+- Superusers and rds_superuser members | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | postgres [Expected] -- superuser; listed in expected_superusers
+- Superusers and rds_superuser members | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | team_admins -- rds_superuser member; not in expected_superusers
+- Key settings | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | ssl -- SSL is off
+- Write privileges | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database inventory | readonly_bi all tables in inv DELETE (direct) -- not in expected_writers; 1 table
+- Write privileges | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database inventory | etl_bulk all tables (pg_write_all_data) INSERT, UPDATE, DELETE (inherited (pg_write_all_data)) -- not in expected_writers; member of pg_write_all_data: can write every table without a grant
+- Write privileges | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database orders | dev_ramesh app.customers, app.orders, app.scratch_orders, app.tmp_fix_2025 INSERT, UPDATE, DELETE, TRUNCATE (direct) -- not in expected_writers; personal login; 4 tables
+...
+```
+The console only says where the mail went:
+```text
+2026-12-02 12:32:53 [INFO] WARNING: 1 of 3 server(s) could not be audited (flagged in the combined report)
+2026-12-02 12:32:53 [INFO] e-mail sent to dba-team@example.com oncall@example.com via sendmail (2 attachment(s))
+```
+Other ways to use it:
+
+- `--no-email` switches it off for one run, whatever the settings say. `--alert-email ADDR` (repeatable) sends to those addresses instead and implies `--email`.
+- `--alert-on high-only` sends only when the run has HIGH findings. When nothing is sent: `e-mail not sent: alert_on = high-only and there are no HIGH findings`.
+- If the mail command fails, the reports are still written, the console says `WARNING: the e-mail to ... could not be sent via sendmail`, and the exit code is `7`.
+
 ## 6. Which databases were audited
 
 If the login cannot connect to one database, the others are still audited, the reports are written, and the exit code is `5`:
@@ -180,4 +250,4 @@ pg_audit.sh: auth = iam needs sslmode = require, verify-ca or verify-full (found
 $ ./pg_audit.sh --server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com --db orders
 pg_audit.sh: cannot audit orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com (database orders) as secaudit_ro: psql: error: connection to server at "orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com" (10.0.1.25), port 5432 failed: FATAL:  password authentication failed for user "secaudit_ro"
 ```
-No report files are written when the run stops with an error (exit codes: 1 usage, 2 settings, 3 connection or query, 4 output; 5 means the reports were written but a database was not audited; 6 means the reports were written but a server was not audited).
+No report files are written when the run stops with an error (exit codes: 1 usage, 2 settings, 3 connection or query, 4 output; 5 means the reports were written but a database was not audited; 6 means the reports were written but a server was not audited; 7 means the reports were written but the e-mail could not be sent).

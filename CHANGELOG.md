@@ -25,4 +25,8 @@ Plain-English features for each release.
 - One combined HTML + CSV for all servers (server column, summary per server, Server filter), plus the usual report of each server.
 - A server that cannot be reached is flagged in the combined report and the console, the other servers continue, and the run exits with the new code `6`.
 - New settings: `servers_file`, `servers_default_scope`, `severity_unreachable`. Existing report files are never overwritten (a `_2` is added).
+- E-mail the report: `--email` (or `email = yes`) sends the report as the mail body (HTML with a text version) with the CSV attached, optionally the HTML report too. Works for one server and for `--servers-file` (one mail for the run). `--no-email`, `--alert-email ADDR`, `--alert-on always|high-only`, `--alert-from`, `--attach-html`, `--attach-csv`.
+- `alert_on = high-only` sends only when there are HIGH findings (`alert_ignore_expected = yes` leaves out the ones tagged Expected). An unreachable server counts as HIGH.
+- Uses the local `sendmail` (HTML body and attachments), or `mail` / `mailx` (text only), like rds-backup-compliance and rds-patch-compliance. No mail password is kept; nothing secret is put in the mail or printed. New exit code `7`: reports written, e-mail could not be sent.
+- New settings (E-mail section of `pg_audit.conf`): `email`, `alert_emails`, `alert_from`, `alert_on`, `alert_ignore_expected`, `attach_html`, `attach_csv`, `attach_prefix`, `mail_command`, `mail_timeout`, `email_subject_prefix`, `email_text_findings`.
 - GitHub Actions workflow: `shellcheck` plus the test suite on PostgreSQL 14, 15, 16 and 17 for every pull request and every push to `main`.

@@ -1,0 +1,59 @@
+PostgreSQL security and permissions audit: 3 server(s)
+Generated: 2026-12-02 07:02:52 UTC | 2026-12-02 12:32:52 IST
+
+server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432: OK; 4 database(s); findings 75 (HIGH 28, MEDIUM 33, LOW 14)
+server billing-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432: OK; 3 database(s); findings 16 (HIGH 7, MEDIUM 5, LOW 4)
+server reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432: UNREACHABLE (cannot audit reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com (database orders) as secaudit_ro: psql: error: connection to server at "reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com" (10.0.3.17), port 5432 failed: Connection timed out)
+servers: 3 (ok 2, partial 0, not audited 1); findings: 92 (HIGH 36, MEDIUM 38, LOW 18)
+
+Findings: 92 (HIGH 36, MEDIUM 38, LOW 18); HIGH includes 5 expected, 31 unexpected
+
+Findings by check:
+  Superusers and rds_superuser members: 9
+  Roles with CREATEROLE or CREATEDB: 7
+  Login roles with no password expiry: 23
+  Key settings: 5
+  Write privileges: 17
+  DDL (CREATE on schema, ownership): 13
+  Objects owned by personal logins: 5
+  Grants to PUBLIC: 8
+  Default privileges: 4
+  Servers not reached: 1
+
+HIGH findings (36 of 36):
+- Superusers and rds_superuser members | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | =HYPERLINK("http://x","y") -- rds_superuser member; not in expected_superusers
+- Superusers and rds_superuser members | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | app_orders -- rds_superuser member; not in expected_superusers
+- Superusers and rds_superuser members | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | dba_manideep [Expected] -- rds_superuser member; listed in expected_superusers
+- Superusers and rds_superuser members | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | dba_oncall [Expected] -- rds_superuser member; listed in expected_superusers
+- Superusers and rds_superuser members | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | dev_nested -- rds_superuser member; not in expected_superusers; personal login
+- Superusers and rds_superuser members | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | postgres [Expected] -- superuser; listed in expected_superusers
+- Superusers and rds_superuser members | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | team_admins -- rds_superuser member; not in expected_superusers
+- Key settings | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | ssl -- SSL is off
+- Write privileges | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database inventory | readonly_bi all tables in inv DELETE (direct) -- not in expected_writers; 1 table
+- Write privileges | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database inventory | etl_bulk all tables (pg_write_all_data) INSERT, UPDATE, DELETE (inherited (pg_write_all_data)) -- not in expected_writers; member of pg_write_all_data: can write every table without a grant
+- Write privileges | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database orders | dev_ramesh app.customers, app.orders, app.scratch_orders, app.tmp_fix_2025 INSERT, UPDATE, DELETE, TRUNCATE (direct) -- not in expected_writers; personal login; 4 tables
+- Write privileges | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database orders | readonly_bi app.customers DELETE (direct) -- not in expected_writers; 1 table
+- Write privileges | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database orders | dev_ramesh all tables in bulk INSERT, UPDATE, DELETE, TRUNCATE (direct) -- not in expected_writers; personal login; 8 tables
+- Write privileges | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database orders | etl_bulk all tables (pg_write_all_data) INSERT, UPDATE, DELETE (inherited (pg_write_all_data)) -- not in expected_writers; member of pg_write_all_data: can write every table without a grant
+- DDL (CREATE on schema, ownership) | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database orders | dev_ramesh app CREATE (direct) -- not in expected_writers; personal login; can create objects in the schema
+- DDL (CREATE on schema, ownership) | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database orders | dev_ramesh bulk OWNER (direct) -- not in expected_writers; personal login; owns the schema: can create, alter and drop objects in it
+- Objects owned by personal logins | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database orders | dev_ramesh bulk OWNER (ownership) -- personal login owns 1 schema
+- Objects owned by personal logins | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database orders | dev_ramesh app.scratch_orders, app.tmp_fix_2025 OWNER (ownership) -- personal login owns 2 tables
+- Objects owned by personal logins | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database orders | dev_ramesh bulk.t1, bulk.t2, bulk.t3, bulk.t4, bulk.t5, +3 more OWNER (ownership) -- personal login owns 8 tables
+- Grants to PUBLIC | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database orders | PUBLIC public CREATE (PUBLIC) -- every role can create objects in schema public
+- Default privileges | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database orders | app_inv future tables in app INSERT, UPDATE, DELETE (default (grantor app_inv, grantee PUBLIC)) -- new tables in app created by app_inv are granted INSERT, UPDATE, DELETE to PUBLIC
+- Write privileges | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database payments | contractor_anita public.ledger INSERT, UPDATE (inherited (payments_rw)) -- not in expected_writers; personal login; 1 table
+- Write privileges | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database payments | contractor_anita public.anita_backup INSERT, UPDATE, DELETE, TRUNCATE (direct) -- not in expected_writers; personal login; 1 table
+- Write privileges | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database payments | payments_rw public.ledger INSERT, UPDATE (direct) -- not in expected_writers; 1 table
+- Write privileges | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database payments | etl_bulk all tables (pg_write_all_data) INSERT, UPDATE, DELETE (inherited (pg_write_all_data)) -- not in expected_writers; member of pg_write_all_data: can write every table without a grant
+- DDL (CREATE on schema, ownership) | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database payments | contractor_anita public CREATE (direct) -- not in expected_writers; personal login; can create objects in the schema
+- Objects owned by personal logins | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database payments | contractor_anita public.anita_backup OWNER (ownership) -- personal login owns 1 table
+- Write privileges | orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database postgres | etl_bulk all tables (pg_write_all_data) INSERT, UPDATE, DELETE (inherited (pg_write_all_data)) -- not in expected_writers; member of pg_write_all_data: can write every table without a grant
+- Superusers and rds_superuser members | billing-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | dba_manideep [Expected] -- rds_superuser member; listed in expected_superusers
+- Superusers and rds_superuser members | billing-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | postgres [Expected] -- superuser; listed in expected_superusers
+- Key settings | billing-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | ssl -- SSL is off
+- Grants to PUBLIC | billing-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database archive | PUBLIC all tables in public SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER (PUBLIC) -- every role has SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER on 1 table
+- Write privileges | billing-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database billing | dev_priya bill.invoices INSERT, UPDATE (direct) -- not in expected_writers; personal login; 1 table
+- Write privileges | billing-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database billing | dev_priya bill.priya_notes INSERT, UPDATE, DELETE, TRUNCATE (direct) -- not in expected_writers; personal login; 1 table
+- Objects owned by personal logins | billing-prd.cluster-xxxx.us-east-1.rds.amazonaws.com | database billing | dev_priya bill.priya_notes OWNER (ownership) -- personal login owns 1 table
+- Servers not reached | reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com -- cannot audit reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com (database orders) as secaudit_ro: psql: error: connection to server at "reports-prd.cluster-xxxx.us-east-1.rds.amazonaws.com" (10.0.3.17), port 5432 failed: Connection timed out
