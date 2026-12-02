@@ -1,0 +1,13 @@
+2026-12-02 11:34:39 [INFO] server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432
+2026-12-02 11:34:39 [INFO] auth: .pgpass / PGPASSWORD (user secaudit_ro)
+2026-12-02 11:34:39 [INFO] connected: PostgreSQL 15.12 (read-only session)
+2026-12-02 11:34:39 [INFO] mode: --all-dbs
+2026-12-02 11:34:39 [INFO] databases: 4 (inventory, orders, payments, postgres); skipped: rdsadmin, template0, template1
+2026-12-02 11:34:39 [INFO] hidden roles: rdsadmin, rdsrepladmin, rds_*, pg_*
+2026-12-02 11:34:39 [INFO] personal logins: dev_*, contractor_*
+2026-12-02 11:34:39 [INFO] server checks: superusers 6, createrole/createdb 3, no password expiry 8, settings 3 finding(s)
+2026-12-02 11:34:39 [INFO] findings: 20 (HIGH 6, MEDIUM 13, LOW 1); HIGH includes 3 expected, 3 unexpected
+2026-12-02 11:34:39 [INFO] per-database checks: not part of this version
+Output (2 files):
+  /home/dba/pg-security-audit/reports/pg_audit_orders-prd_20261202_060439.html
+  /home/dba/pg-security-audit/reports/pg_audit_orders-prd_20261202_060439.csv
