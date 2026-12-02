@@ -2,11 +2,13 @@
 
 `pg_audit.sh` is a **read-only** security and permissions audit for PostgreSQL and Aurora PostgreSQL. You give it a server and a database (or `--all-dbs`) and it writes one HTML report and one Excel-safe CSV, and prints the full path of both.
 
-**Status:** server-level checks, per-database checks, multi-server runs (`--servers-file`) and e-mail of the report are in this version.
+**Version 1.0.0.** Server-level checks, per-database checks, multi-server runs (`--servers-file`) and e-mail of the report.
 
 ![HTML report: summary cards, findings by check, one table per check](samples/pg_audit_orders-prd_20261202_061847.png)
 
-Sample output with fake host and role names is in [samples/](samples/); commands with their output are in [EXAMPLES.md](EXAMPLES.md).
+Sample output with fake host and role names is in [samples/](samples/). Commands with their real sample output are in [EXAMPLES.md](EXAMPLES.md): one example each for `--check-conf`, one database, `--all-dbs`, `--servers-file` (including an unreachable server), `--email` (always and `high-only`), and exit codes 5, 6 and 7.
+
+What changed in each release is in [CHANGELOG.md](CHANGELOG.md), and on the [What's new](https://manideepgrandhi.github.io/pg-security-audit/) page after this release is published.
 
 ## What it checks
 
@@ -155,6 +157,18 @@ All settings are in [`pg_audit.conf`](pg_audit.conf), each with a short comment:
 - `.csv`: one row per finding (and per setting checked). Excel-safe: all-digit values with a leading zero and date-like values are written as text (`="0123"`), and any other cell that starts with `=`, `+`, `-` or `@` gets a leading apostrophe.
 
 The console prints each step and, at the end, the full path of every file written.
+
+## Examples
+
+[EXAMPLES.md](EXAMPLES.md) walks through each feature with the command and the real console output (fake host and role names):
+
+1. `--check-conf` (no connection)
+2. One database (`--db`)
+3. Every database (`--all-dbs`)
+4. Several servers (`--servers-file`), including one that cannot be reached
+5. E-mail the report (`--email`), and `--alert-on high-only`
+6. Exit codes 5 (a database was not audited), 6 (a server was not audited) and 7 (the e-mail could not be sent)
+7. IAM login, reading the CSV, a quieter report, and usage errors
 
 ## Tests
 

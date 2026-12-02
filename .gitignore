@@ -2,3 +2,5 @@ reports/
 __pycache__/
 *.py[cod]
 *.log
+
+whats-new/dist/
